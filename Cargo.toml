@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sdk",
+    "crates/core",
+    "crates/app",
+    "crates/mock",
+    "crates/github",
+    "crates/gitlab",
+    "crates/slack",
+    "crates/graph-mail",
+]
+
+# Shared dependency versions. Crates pin to these so `cargo` resolves one copy
+# of each heavy dependency. `iced` is pinned exactly: it is a pre-1.0 crate and
+# minor releases break APIs (see docs/decisions/0001-ui-framework.md).
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+dirs = "6"
+keyring = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"

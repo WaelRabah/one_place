@@ -1,0 +1,20 @@
+[package]
+name = "one-place-graph-mail"
+version = "0.1.0"
+edition = "2021"
+description = "Microsoft Graph mail source plugin for One Place (delegated Mail.Read, delta sync)."
+license = "MIT"
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+one-place-sdk = { path = "../sdk" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]

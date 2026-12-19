@@ -1,0 +1,29 @@
+[package]
+name = "one-place-core"
+version = "0.1.0"
+edition = "2021"
+description = "One Place host: supervisor, ingestor, SQLite read model, triage, AppService. UI-agnostic; owns item versions."
+license = "MIT"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+one-place-sdk = { path = "../sdk" }
+one-place-mock = { path = "../mock" }
+one-place-github = { path = "../github" }
+one-place-gitlab = { path = "../gitlab" }
+one-place-slack = { path = "../slack" }
+one-place-graph-mail = { path = "../graph-mail" }
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

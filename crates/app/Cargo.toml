@@ -1,0 +1,28 @@
+[package]
+name = "one-place"
+version = "0.1.0"
+edition = "2021"
+description = "One Place desktop app (Iced). Composition root: wires one-place-core to the three-pane UI. All Iced code lives here."
+license = "MIT"
+
+[[bin]]
+name = "one-place"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+iced = { version = "=0.14.0", features = ["tokio", "debug"] }
+one-place-core = { path = "../core" }
+one-place-sdk = { path = "../sdk" }
+one-place-mock = { path = "../mock", optional = true }
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[features]
+default = []
+# Demo/mock sources are compiled in only for local UI testing, never into
+# release binaries (see docs/decisions/0000-design-amendments.md, Q4).
+demo-sources = ["dep:one-place-mock"]

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>One Place — UI Mock</title>
+<style>
+  :root{
+    --bg:#f4f2ee; --panel:#fdfcf9; --ink:#1d1f24; --dim:#6b6f78; --faint:#a8abb3;
+    --line:#e5e1d8; --accent:#c2410c; --accent-soft:#fdeee6;
+    --ok:#2f7d4f; --card:#ffffff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,"SF Pro Text","Segoe UI",Inter,system-ui,sans-serif;background:var(--bg);color:var(--ink);}
+  .frame{max-width:1080px;margin:32px auto;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--panel);box-shadow:0 24px 60px rgba(29,31,36,.12)}
+  header{display:flex;align-items:center;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line)}
+  .logo{width:26px;height:26px;border-radius:8px;background:var(--ink);color:#fff;display:grid;place-items:center;font-weight:700;font-size:13px}
+  .title{font-size:15px;font-weight:600;letter-spacing:-.01em}
+  .subtitle{font-size:12px;color:var(--dim)}
+  .spacer{flex:1}
+  kbd{font-family:inherit;font-size:11px;background:#efece4;border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:2px 7px;color:var(--dim)}
+  .btn{font-size:12px;border:1px solid var(--line);background:#fff;border-radius:8px;padding:5px 10px;color:var(--ink)}
+  main{display:grid;grid-template-columns:190px 1fr 320px;min-height:480px}
+  aside.left{border-right:1px solid var(--line);padding:14px 10px;background:#faf8f3}
+  .rail-label{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint);padding:0 8px 8px}
+  .src{display:flex;align-items:center;gap:9px;padding:8px;border-radius:9px;font-size:13px;color:var(--dim);cursor:pointer}
+  .src:hover{background:#f1ede3}
+  .src.active{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(29,31,36,.08);font-weight:600}
+  .dot{width:8px;height:8px;border-radius:50%;flex:none}
+  .count{margin-left:auto;font-size:11px;font-variant-numeric:tabular-nums;background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:1px 7px;font-weight:600}
+  .count.zero{background:#efece4;color:var(--faint)}
+  .inbox{border-right:1px solid var(--line);padding:14px 16px}
+  .inbox-head{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}
+  .inbox-head h2{font-size:15px;margin:0;font-weight:650}
+  .inbox-head .hint{font-size:12px;color:var(--faint)}
+  .item{display:flex;gap:11px;padding:11px 10px;border-radius:10px;border-bottom:1px solid #f0ece2;cursor:pointer}
+  .item:hover{background:#faf8f3}
+  .item.selected{background:#fff;box-shadow:inset 0 0 0 1px var(--line),0 1px 4px rgba(29,31,36,.06)}
+  .avatar{width:30px;height:30px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:11px;font-weight:700;color:#fff}
+  .item .meta{display:flex;gap:8px;align-items:baseline}
+  .item .who{font-size:13px;font-weight:600}
+  .item .where{font-size:11px;color:var(--faint)}
+  .item .when{margin-left:auto;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;flex:none}
+  .item .head{font-size:13.5px;margin-top:1px}
+  .item .snip{font-size:12.5px;color:var(--dim);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .unread{width:8px;height:8px;border-radius:50%;background:var(--accent);margin-top:6px;flex:none}
+  .tag{font-size:10.5px;font-weight:600;border-radius:999px;padding:1px 7px;vertical-align:2px}
+  .tag.mention{background:var(--accent-soft);color:var(--accent)}
+  .tag.review{background:#e9f4ec;color:var(--ok)}
+  .tag.ci{background:#fdecec;color:#b3352c}
+  .detail{padding:16px;background:#faf8f3}
+  .detail .kind{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+  .detail h3{font-size:15px;margin:6px 0 2px;line-height:1.35}
+  .detail .from{font-size:12.5px;color:var(--dim)}
+  .detail .body{font-size:13.5px;line-height:1.55;color:#34373e;margin:14px 0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .detail .body code{background:#f1ede3;border-radius:4px;padding:0 4px;font-size:12px}
+  .cta{display:inline-flex;align-items:center;gap:6px;background:var(--ink);color:#fff;border:0;border-radius:9px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer}
+  .cirow{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--dim);margin-top:12px}
+  footer{display:flex;gap:18px;align-items:center;padding:9px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--dim);background:#faf8f3}
+  footer .ok{color:var(--ok)}
+  .note{max-width:1080px;margin:14px auto 40px;font-size:13px;color:var(--dim);line-height:1.6;padding:0 4px}
+  .note b{color:var(--ink)}
+</style>
+</head>
+<body>
+  <div class="frame">
+    <header>
+      <div class="logo">1</div>
+      <div>
+        <div class="title">One Place</div>
+        <div class="subtitle">Everything that needs you, in one window</div>
+      </div>
+      <div class="spacer"></div>
+      <kbd>⌘K</kbd><span style="font-size:12px;color:var(--dim)">Search &amp; commands</span>
+      <button class="btn">⚙ Settings</button>
+    </header>
+    <main>
+      <aside class="left">
+        <div class="rail-label">Sources</div>
+        <div class="src active"><span class="dot" style="background:var(--ink)"></span>All sources<span class="count">7</span></div>
+        <div class="src"><span class="dot" style="background:#7c3aed"></span>Slack<span class="count">3</span></div>
+        <div class="src"><span class="dot" style="background:#2563eb"></span>Outlook<span class="count">2</span></div>
+        <div class="src"><span class="dot" style="background:#c2410c"></span>GitLab<span class="count">2</span></div>
+        <div class="src" style="opacity:.55"><span class="dot" style="background:#c8c4bb"></span>GitHub<span class="count zero">off</span></div>
+        <div class="rail-label" style="margin-top:18px">Filters</div>
+        <div class="src"><span style="width:8px"></span>Mentions<span class="count">2</span></div>
+        <div class="src"><span style="width:8px"></span>Reviews<span class="count">1</span></div>
+        <div class="src"><span style="width:8px"></span>CI failures<span class="count">1</span></div>
+      </aside>
+      <section class="inbox">
+        <div class="inbox-head"><h2>Inbox</h2><span class="hint">↑↓ navigate · Enter open · 1–4 switch source</span></div>
+        <div class="item selected">
+          <span class="unread"></span>
+          <div class="avatar" style="background:#7c3aed">S</div>
+          <div style="flex:1;min-width:0">
+            <div class="meta"><span class="who">Sarah Chen</span><span class="where">Slack · #eng-platform</span><span class="when">9:41</span></div>
+            <div class="head">Mentioned you <span class="tag mention">@you</span></div>
+            <div class="snip">can you take a look at MR !482 before standup? CI is green on the latest…</div>
+          </div>
+        </div>
+        <div class="item">
+          <span class="unread"></span>
+          <div class="avatar" style="background:#c2410c">GL</div>
+          <div style="flex:1;min-width:0">
+            <div class="meta"><span class="who">GitLab</span><span class="where">platform/api</span><span class="when">9:38</span></div>
+            <div class="head">Review requested <span class="tag review">MR !482</span></div>
+            <div class="snip">feat: rate-limit the public v2 endpoints · 14 files changed</div>
+          </div>
+        </div>
+        <div class="item">
+          <span class="unread"></span>
+          <div class="avatar" style="background:#2563eb">M</div>
+          <div style="flex:1;min-width:0">
+            <div class="meta"><span class="who">Outlook</span><span class="where">Priya Nair</span><span class="when">9:12</span></div>
+            <div class="head">Q3 planning — budget sign-off needed</div>
+            <div class="snip">Hi team, attaching the revised numbers for Q3. Please confirm by Friday…</div>
+          </div>
+        </div>
+        <div class="item">
+          <div style="width:8px"></div>
+          <div class="avatar" style="background:#b3352c">CI</div>
+          <div style="flex:1;min-width:0">
+            <div class="meta"><span class="who">GitLab CI</span><span class="where">platform/api · main</span><span class="when">8:57</span></div>
+            <div class="head">Pipeline failed <span class="tag ci">2 jobs</span></div>
+            <div class="snip">test: integration suite timeout on <code style="background:#f1ede3;border-radius:4px;padding:0 4px">auth.spec</code></div>
+          </div>
+        </div>
+        <div class="item">
+          <div style="width:8px"></div>
+          <div class="avatar" style="background:#7c3aed">T</div>
+          <div style="flex:1;min-width:0">
+            <div class="meta"><span class="who">Tom Alvarez</span><span class="where">Slack · DM</span><span class="when">8:30</span></div>
+            <div class="head">Sent you the vendor quote</div>
+            <div class="snip">PDF attached — same pricing as last quarter, no rush today</div>
+          </div>
+        </div>
+      </section>
+      <section class="detail">
+        <div class="kind">Slack · Mention</div>
+        <h3>in #eng-platform</h3>
+        <div class="from">Sarah Chen · 9:41 AM</div>
+        <div class="body">@you can you take a look at <b>MR !482</b> before standup? CI is green on the latest pipeline, and I rebased it this morning so it should be a clean review. The rate-limit logic is in <code>middleware/ratelimit.rs</code> if you want the short version. 🙏</div>
+        <button class="cta">Open in Slack ↗</button>
+        <div class="cirow"><span style="color:var(--ok)">●</span> MR !482 — pipeline #12,483 passed · 6m 12s</div>
+        <div class="cirow"><span style="color:var(--faint)">●</span> 2 approvals still needed · you are reviewer 1 of 2</div>
+      </section>
+    </main>
+    <footer>
+      <span><b style="color:var(--ink)">7 unread</b> · 2 mentions · 1 review requested</span>
+      <span class="spacer"></span>
+      <span class="ok">● Slack connected</span><span class="ok">● Outlook connected</span><span class="ok">● GitLab connected</span>
+    </footer>
+  </div>
+  <p class="note">This is a <b>static design mock</b>, not the app itself. The real One Place will be built in Rust with Iced. Layout direction: calm neutrals, one accent for "needs you", keyboard-first (⌘K, arrows, 1–4), detail pane slides in, dark mode follows the OS. The full architecture — plugin trait, normalized event model, GitLab↔GitHub swap by config — is in <b>DESIGN.md</b> in the repo.</p>
+</body>
+</html>

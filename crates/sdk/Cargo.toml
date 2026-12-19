@@ -1,0 +1,25 @@
+[package]
+name = "one-place-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "The plugin contract for One Place: normalized items, control channel, secrets. Implemented by provider plugins; consumed by the host. Depends on neither."
+license = "MIT"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+keyring.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+
+[features]
+default = []
+# Re-export tokio test utilities for downstream contract tests.
+test-utils = []
