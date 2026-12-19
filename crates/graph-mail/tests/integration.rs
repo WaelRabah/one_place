@@ -1745,3 +1745,191 @@ async fn legacy_archive_link_migrates_to_archive_not_inbox() {
         .expect("legacy archive delta mail landed");
     assert_eq!(m5.folder.as_deref(), Some("archive"));
 }
+
+/// Regression (review finding 6): removing a folder from `folders`
+/// orphans its `folders.<x>.delta_link` cursor key — `folder_list()`
+/// never returns it again, so nothing sweeps or removes the key. On
+/// restart with the folder gone from config, the plugin must prune
+/// the key (riding the next cursor-carrying batch) while its
+/// previously synced rows are intentionally RETAINED: deleting
+/// user-visible mail on a config edit is the plugin's call to
+/// refuse — the rows stay visible under Mail / All folders / the
+/// folder rail, just no longer updated or deleted.
+#[tokio::test]
+async fn removing_folder_prunes_cursor_key_and_retains_rows() {
+    let server = FakeGraph::spawn();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // --- First run: snapshot [inbox, sentitems] so both folders have
+    // item rows and per-folder delta links in the cursor. ---
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        Default::default(),
+                        Some(&["inbox", "sentitems"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut done_id = None;
+    let mut committed = None;
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_some(), "first run stages a snapshot");
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone {
+                snapshot_id,
+                cursor,
+                ..
+            } => {
+                done_id = Some(snapshot_id);
+                committed = cursor;
+                break;
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    let cursor = committed.expect("cursor committed");
+    assert!(cursor.get_str("folders.inbox.delta_link").is_some());
+    assert!(
+        cursor
+            .get_str("folders.sentitems.delta_link")
+            .is_some_and(|l| l.contains("S2")),
+        "both folder links exist before the config edit: {:?}",
+        cursor.to_json()
+    );
+    let report = ingestor
+        .handle(PluginOutput::SnapshotDone {
+            instance: "work-mail".into(),
+            snapshot_id: done_id.unwrap(),
+            cursor: Some(cursor),
+        })
+        .unwrap();
+    assert!(report.cursor_saved, "snapshot reconciles and commits");
+
+    // The sentitems mail is on disk (s1) under its folder.
+    let s1 = ingestor
+        .store()
+        .get_item("work-mail", "s1")
+        .unwrap()
+        .expect("sentitems mail synced");
+    assert_eq!(s1.folder.as_deref(), Some("sentitems"));
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // --- Restart with sentitems REMOVED from the config. ---
+    let stored_cursor = ingestor
+        .store()
+        .load_cursor("work-mail")
+        .unwrap()
+        .expect("cursor saved");
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(&server, refresh_secrets(), stored_cursor, Some(&["inbox"])),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    // The pruned key rides the first cursor-carrying batch: the
+    // inbox sweep (its link survives) commits a cursor with no
+    // sentitems entry.
+    let mut pruned = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !pruned {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no post-restart cursor batch"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_none(), "inbox still sweeps its link");
+                if let Some(c) = &batch.cursor {
+                    pruned = c.get("folders.sentitems").is_none()
+                        && c.get_str("folders.inbox.delta_link").is_some();
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("inbox has a link; only the unconfigured key was pruned")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // The persisted cursor: sentitems gone, inbox kept.
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    assert!(
+        stored.get("folders.sentitems").is_none(),
+        "the orphaned sentitems cursor key is pruned: {:?}",
+        stored.to_json()
+    );
+    assert!(
+        stored
+            .get_str("folders.inbox.delta_link")
+            .is_some_and(|l| l.contains("A2")),
+        "the still-configured inbox keeps its link"
+    );
+
+    // Documented retention: the orphaned rows are NOT deleted; they
+    // stay visible under Mail / All folders / the folder rail, just
+    // no longer updated or deleted by syncs.
+    let s1 = ingestor
+        .store()
+        .get_item("work-mail", "s1")
+        .unwrap()
+        .expect("previously synced sentitems rows are retained");
+    assert_eq!(
+        s1.folder.as_deref(),
+        Some("sentitems"),
+        "retained rows keep their folder"
+    );
+}

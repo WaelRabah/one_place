@@ -41,6 +41,20 @@
 //! marker stays after the migration so the host can still see which
 //! folder the legacy position (and any folder-less legacy rows)
 //! belonged to.
+//!
+//! A folder that leaves the config no longer matches anything in
+//! `folder_list()`, so its `folders.<folder>.delta_link` cursor key
+//! would never be swept or removed again. On every run such keys
+//! are pruned up front ([`prune_unconfigured_folders`]), and the
+//! prunes ride the next cursor-carrying batch or `SnapshotDone`.
+//! Previously synced ITEM rows for a pruned folder are intentionally
+//! NOT deleted — removing user-visible mail on a config edit is not
+//! the plugin's call. They are retained (visible under Mail / All
+//! folders / the folder rail) but no longer updated or deleted by
+//! syncs, which is logged as a warning per pruned folder. The same
+//! applies to a legacy top-level `delta_link` whose owner folder is
+//! no longer configured; the small `legacy_folder` marker is kept in
+//! both cases as historic metadata for the host.
 
 pub mod html;
 pub mod model;
@@ -127,6 +141,12 @@ impl SourcePlugin for GraphMailPlugin {
                 cursor.set(LEGACY_FOLDER_KEY, folder.clone());
             }
         }
+        // Folders that left the config leave their cursor keys behind
+        // (nothing sweeps or removes them otherwise). Prune up front so
+        // the removals ride the next cursor-carrying batch or the
+        // SnapshotDone; previously synced rows are intentionally kept
+        // (see `prune_unconfigured_folders`).
+        prune_unconfigured_folders(&mut cursor, &folders, legacy_folder.as_deref());
         let any_link = folders
             .iter()
             .any(|folder| delta_link_for(&cursor, folder, legacy_folder.as_deref()).is_some());
@@ -679,6 +699,73 @@ fn set_folder_delta_link(
 /// Decrement the snapshot page cap as pages land.
 fn page_cap(page_size: usize, remaining: usize) -> usize {
     page_size.min(remaining.max(1))
+}
+
+/// Prune cursor entries for folders that left the config.
+///
+/// `folders` is this run's configured [`GraphOptions::folder_list`];
+/// `legacy_owner` is the resolved owner of the legacy top-level
+/// [`LEGACY_DELTA_LINK`] (the marker is the fallback when `None`).
+///
+/// - every key under the cursor's `folders` object that is not in the
+///   configured list is removed (the whole `folders.<name>` entry —
+///   folder names never contain `.`, so each key is exactly one
+///   path segment and `folder_list` filters such names);
+/// - a stale legacy top-level `delta_link` whose owner folder is NOT
+///   in the configured list is removed; while its owner is still
+///   configured the link stays (it will be consumed by that folder's
+///   sweep).
+///
+/// The `legacy_folder` marker is KEPT either way: it is small
+/// historic metadata the host uses to stamp folder-less legacy rows.
+///
+/// Previously synced ITEM rows for a pruned folder are intentionally
+/// NOT deleted — that is the safe default, and each prune warns that
+/// the rows are retained (still visible under Mail / All folders /
+/// the folder rail) but no longer updated or deleted.
+fn prune_unconfigured_folders(cursor: &mut Cursor, folders: &[String], legacy_owner: Option<&str>) {
+    // Enumerate the per-folder keys via the JSON view; each removal
+    // prunes the parent `folders` map when it empties.
+    let keys: Vec<String> = cursor
+        .to_json()
+        .get("folders")
+        .and_then(|view| view.as_object())
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in keys {
+        if folders.iter().any(|configured| configured == &key) {
+            continue;
+        }
+        cursor.remove(&format!("folders.{key}"));
+        tracing::warn!(
+            "graph-mail: folder {key:?} is no longer configured; pruned its \
+             cursor key. Previously synced items are retained (visible under \
+             Mail / All folders / the folder rail) but no longer updated \
+             or deleted"
+        );
+    }
+
+    // The stale legacy top-level link: never swept once its owner
+    // folder left the config, so remove it instead of letting it rot
+    // in the cursor forever. The marker stays behind.
+    if cursor.get_str(LEGACY_DELTA_LINK).is_some() {
+        let owner = legacy_owner
+            .map(str::to_owned)
+            .or_else(|| legacy_folder_from_cursor_marker(cursor));
+        if let Some(folder) = owner {
+            if !folders.iter().any(|configured| configured == &folder) {
+                cursor.remove(LEGACY_DELTA_LINK);
+                tracing::warn!(
+                    "graph-mail: legacy top-level delta_link removed; its \
+                     owner folder {folder:?} is no longer configured. Previously \
+                     synced items are retained (visible under Mail / All \
+                     folders / the folder rail) but no longer updated or \
+                     deleted. The legacy_folder marker is kept as historic \
+                     metadata"
+                );
+            }
+        }
+    }
 }
 
 /// Bounded backfill of one folder, up to `max_backfill` items. When
@@ -1325,6 +1412,113 @@ mod tests {
         assert_eq!(
             resolve_legacy_folder(&cursor, &options, &folders).as_deref(),
             Some("inbox")
+        );
+    }
+
+    fn folder_vec(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn prune_removes_unconfigured_folder_keys() {
+        let mut cursor = Cursor::new();
+        cursor.set("folders.inbox.delta_link", "inbox-A2");
+        cursor.set("folders.sentitems.delta_link", "sent-S2");
+
+        prune_unconfigured_folders(&mut cursor, &folder_vec(&["inbox"]), None);
+
+        assert_eq!(
+            cursor.get_str("folders.inbox.delta_link"),
+            Some("inbox-A2"),
+            "the configured folder's key survives"
+        );
+        assert!(
+            cursor.get("folders.sentitems").is_none(),
+            "the removed folder's whole entry is pruned (not just its link)"
+        );
+
+        // Pruning the LAST folder key removes the empty `folders`
+        // parent too (Cursor::remove prunes empty parents).
+        let mut cursor = Cursor::new();
+        cursor.set("folders.sentitems.delta_link", "sent-S2");
+        prune_unconfigured_folders(&mut cursor, &folder_vec(&["inbox"]), None);
+        assert!(
+            cursor.get("folders").is_none(),
+            "empty folders parent pruned"
+        );
+    }
+
+    #[test]
+    fn prune_removes_stale_legacy_link_when_owner_unconfigured() {
+        // Marker-recorded owner (no arg): the marker alone names the
+        // owner, the link goes, the marker STAYS.
+        let mut cursor = Cursor::new();
+        cursor.set(
+            LEGACY_DELTA_LINK,
+            "https://graph.test/v1.0/me/mailFolders/archive/messages/delta?%24deltatoken=OLD",
+        );
+        cursor.set(LEGACY_FOLDER_KEY, "archive");
+        prune_unconfigured_folders(&mut cursor, &folder_vec(&["inbox"]), None);
+        assert!(
+            cursor.get_str(LEGACY_DELTA_LINK).is_none(),
+            "the legacy link of an unconfigured owner is removed"
+        );
+        assert_eq!(
+            cursor.get_str(LEGACY_FOLDER_KEY),
+            Some("archive"),
+            "the legacy_folder marker is kept as historic metadata"
+        );
+
+        // Arg-recorded owner without any marker.
+        let mut cursor = Cursor::new();
+        cursor.set(
+            LEGACY_DELTA_LINK,
+            "https://graph.test/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=OLD",
+        );
+        prune_unconfigured_folders(&mut cursor, &folder_vec(&["inbox"]), Some("sentitems"));
+        assert!(
+            cursor.get_str(LEGACY_DELTA_LINK).is_none(),
+            "the arg owner (unconfigured) removes the link even without a marker"
+        );
+
+        // A folder key prune and a stale legacy link prune compose.
+        let mut cursor = Cursor::new();
+        cursor.set("folders.inbox.delta_link", "inbox-A2");
+        cursor.set("folders.sentitems.delta_link", "sent-S2");
+        cursor.set(LEGACY_DELTA_LINK, "legacy-old");
+        cursor.set(LEGACY_FOLDER_KEY, "archive");
+        prune_unconfigured_folders(&mut cursor, &folder_vec(&["inbox"]), None);
+        assert_eq!(cursor.get_str("folders.inbox.delta_link"), Some("inbox-A2"));
+        assert!(cursor.get("folders.sentitems").is_none());
+        assert!(cursor.get_str(LEGACY_DELTA_LINK).is_none());
+        assert_eq!(cursor.get_str(LEGACY_FOLDER_KEY), Some("archive"));
+    }
+
+    #[test]
+    fn prune_keeps_legacy_link_while_owner_configured() {
+        let folders = folder_vec(&["inbox", "sentitems"]);
+
+        // Owner (arg and marker agree) still configured: keep the link
+        // so the owner folder's sweep consumes it.
+        let mut cursor = Cursor::new();
+        cursor.set(LEGACY_DELTA_LINK, "legacy-inbox");
+        cursor.set(LEGACY_FOLDER_KEY, "inbox");
+        prune_unconfigured_folders(&mut cursor, &folders, Some("inbox"));
+        assert_eq!(
+            cursor.get_str(LEGACY_DELTA_LINK),
+            Some("legacy-inbox"),
+            "the link survives while its owner is configured"
+        );
+
+        // Unresolved owner (no arg, no marker): keep — attributing the
+        // link to no folder is not grounds to drop its position.
+        let mut cursor = Cursor::new();
+        cursor.set(LEGACY_DELTA_LINK, "mystery");
+        prune_unconfigured_folders(&mut cursor, &folders, None);
+        assert_eq!(
+            cursor.get_str(LEGACY_DELTA_LINK),
+            Some("mystery"),
+            "an unattributed legacy link is kept"
         );
     }
 }

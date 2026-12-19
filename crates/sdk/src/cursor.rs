@@ -21,7 +21,13 @@
 //!   `"delta_link"` (recorded once when the owner is resolved, then kept).
 //!   Legacy single-folder cursors may still carry a top-level
 //!   `"delta_link"`; the plugin migrates it into
-//!   `folders.<folder>.delta_link` on the next write.
+//!   `folders.<folder>.delta_link` on the next write. Folder keys for
+//!   folders no longer in the config are pruned on write (a stale legacy
+//!   top-level `"delta_link"` too, once its owner folder is unconfigured)
+//!   while the rows previously synced for them are intentionally retained
+//!   — still visible under Mail / All folders / the folder rail, just no
+//!   longer updated or deleted. The `legacy_folder` marker survives
+//!   pruning as historic metadata for the host.
 
 use serde_json::Value;
 
