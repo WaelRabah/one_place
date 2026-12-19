@@ -15,10 +15,13 @@
 //! - `slack`: `{ "channels": { "<id>": { "latest": string } },
 //!   "threads": { "<thread_ts>": { "latest": string } } }` — persisted
 //!   read position per channel and per thread.
-//! - `graph-mail`: `{ "folders": { "<folder>": { "delta_link": string? } } }` —
-//!   OData delta link per mail folder. Legacy single-folder cursors may
-//!   still carry a top-level `"delta_link"`; the plugin migrates it on the
-//!   next write.
+//! - `graph-mail`: `{ "folders": { "<folder>": { "delta_link": string? } },
+//!   "legacy_folder": string? }` — OData delta link per mail folder, plus
+//!   the folder that owned a legacy single-folder cursor's top-level
+//!   `"delta_link"` (recorded once when the owner is resolved, then kept).
+//!   Legacy single-folder cursors may still carry a top-level
+//!   `"delta_link"`; the plugin migrates it into
+//!   `folders.<folder>.delta_link` on the next write.
 
 use serde_json::Value;
 

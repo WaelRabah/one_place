@@ -31,10 +31,16 @@
 //! locally, and reading stays local (read-only v1 — we never PATCH).
 //!
 //! Cursor (documented in the SDK):
-//! `{ "folders": { "<folder>": { "delta_link": string? } } }`. A legacy
-//! top-level `{ "delta_link": string? }` from the single-folder plugin is
-//! used only for the legacy `folder` config and removed as soon as any
-//! per-folder link is written.
+//! `{ "folders": { "<folder>": { "delta_link": string? } },
+//! "legacy_folder": string? }`. A legacy top-level
+//! `{ "delta_link": string? }` from the single-folder plugin is
+//! attributed to exactly one owner folder — resolved once from the
+//! recorded `legacy_folder` marker, else the link's own URL path,
+//! else the explicit `folder` option — served to that folder alone,
+//! and removed when that folder writes its own per-folder link. The
+//! marker stays after the migration so the host can still see which
+//! folder the legacy position (and any folder-less legacy rows)
+//! belonged to.
 
 pub mod html;
 pub mod model;
@@ -108,12 +114,32 @@ impl SourcePlugin for GraphMailPlugin {
 
         let mut cursor = ctx.cursor.clone();
         let folders = options.folder_list();
+        // Which configured folder owns a legacy top-level delta_link:
+        // the cursor marker, else the link's URL path, else the
+        // explicit `folder` option. Resolved once and recorded in the
+        // cursor while the legacy link still exists, so neither later
+        // runs nor the host's migration of folder-less legacy rows
+        // depend on live config (a dropped `folder` line used to
+        // re-file the link under inbox).
+        let legacy_folder = resolve_legacy_folder(&cursor, &options, &folders);
+        if cursor.get_str(LEGACY_DELTA_LINK).is_some() {
+            if let Some(folder) = &legacy_folder {
+                cursor.set(LEGACY_FOLDER_KEY, folder.clone());
+            }
+        }
         let any_link = folders
             .iter()
-            .any(|folder| delta_link_for(&cursor, folder, &options.folder).is_some());
+            .any(|folder| delta_link_for(&cursor, folder, legacy_folder.as_deref()).is_some());
         if !any_link {
-            let snapshot_id =
-                snapshot_all_folders(&ctx, &mut tokens, &options, &mut cursor, &out).await?;
+            let snapshot_id = snapshot_all_folders(
+                &ctx,
+                &mut tokens,
+                &options,
+                legacy_folder.as_deref(),
+                &mut cursor,
+                &out,
+            )
+            .await?;
             out.send(PluginOutput::SnapshotDone {
                 instance: ctx.instance.clone(),
                 snapshot_id,
@@ -122,7 +148,15 @@ impl SourcePlugin for GraphMailPlugin {
             .await
             .ok();
         } else {
-            delta_sweep(&ctx, &mut tokens, &options, &mut cursor, &out).await?;
+            delta_sweep(
+                &ctx,
+                &mut tokens,
+                &options,
+                legacy_folder.as_deref(),
+                &mut cursor,
+                &out,
+            )
+            .await?;
         }
         out.send(PluginOutput::Status {
             instance: ctx.instance.clone(),
@@ -137,7 +171,7 @@ impl SourcePlugin for GraphMailPlugin {
             tokio::select! {
                 _ = tokio::time::sleep(poll) => {
                     if let Err(e) =
-                        delta_sweep(&ctx, &mut tokens, &options, &mut cursor, &out).await
+                        delta_sweep(&ctx, &mut tokens, &options, legacy_folder.as_deref(), &mut cursor, &out).await
                     {
                         report_error(&ctx, &out, &e).await;
                         if matches!(e, PluginError::Auth(_)) {
@@ -149,7 +183,7 @@ impl SourcePlugin for GraphMailPlugin {
                     match msg {
                         Some(ControlMsg::Refresh) => {
                             if let Err(e) =
-                                delta_sweep(&ctx, &mut tokens, &options, &mut cursor, &out).await
+                                delta_sweep(&ctx, &mut tokens, &options, legacy_folder.as_deref(), &mut cursor, &out).await
                             {
                                 report_error(&ctx, &out, &e).await;
                                 if matches!(e, PluginError::Auth(_)) {
@@ -494,36 +528,150 @@ fn delta_latest_url(options: &GraphOptions, folder: &str) -> String {
 }
 
 const LEGACY_DELTA_LINK: &str = "delta_link";
+/// Top-level marker recording which folder owned the legacy
+/// single-folder top-level [`LEGACY_DELTA_LINK`]: written when the
+/// owner is first resolved (while the legacy link still exists) and
+/// kept after the migration so the owner is never re-derived from
+/// live config and the host can route folder-less legacy rows.
+const LEGACY_FOLDER_KEY: &str = "legacy_folder";
 
 fn folder_delta_path(folder: &str) -> String {
     format!("folders.{folder}.delta_link")
 }
 
+/// Percent-decode a URL path segment (`My%20Folder` → `My Folder`):
+/// `%XX` escapes decode to raw bytes; invalid UTF-8 falls back
+/// lossily. The inverse of [`encode_path_segment`], used to read the
+/// folder name back out of a delta-link URL.
+fn percent_decode(segment: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The mail folder a delta-link URL walks, read from its
+/// `/mailFolders/<segment>/messages/delta` path: the segment is
+/// percent-decoded and OData quoting (`mailFolders('x')`) is
+/// tolerated. `None` when the URL carries no (or an empty) folder
+/// segment — such links have no folder their position can be
+/// attributed to.
+pub fn folder_from_delta_link(link: &str) -> Option<String> {
+    // `/mailFolders<sep>…`, where <sep> is `/` (the common form) or
+    // `(` (OData quoting, `mailFolders('x')`).
+    let rest = link.split("/mailFolders").nth(1)?;
+    let rest = rest.strip_prefix('/').or_else(|| rest.strip_prefix('('))?;
+    let segment = rest.split(['/', ')']).next()?;
+    let segment = segment.split('?').next().unwrap_or(segment);
+    // Strip the quotes of `('x')` when present.
+    let folder = segment
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(segment);
+    let decoded = percent_decode(folder);
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+/// Which folder owned the cursor's legacy single-folder top-level
+/// `delta_link`: the recorded `legacy_folder` marker, else the
+/// folder parsed from the link URL. Pure cursor reading — no config.
+pub fn legacy_folder_from_cursor(cursor: &Cursor) -> Option<String> {
+    if let Some(marker) = legacy_folder_from_cursor_marker(cursor) {
+        return Some(marker);
+    }
+    folder_from_delta_link(cursor.get_str(LEGACY_DELTA_LINK)?)
+}
+
+/// Resolve which CONFIGURED folder owns the legacy top-level
+/// `delta_link`, in order:
+///
+/// (a) the cursor's `legacy_folder` marker — authoritative once
+///     written; live config is never re-read after it exists;
+/// (b) else the folder named by the link's own URL path, when it
+///     matches a configured folder;
+/// (c) else the explicit `folder` option, when it matches a
+///     configured folder;
+/// (d) else `None` — never a default back to `inbox` when `folders`
+///     are configured and the `folder` line was dropped.
+fn resolve_legacy_folder(
+    cursor: &Cursor,
+    options: &GraphOptions,
+    folders: &[String],
+) -> Option<String> {
+    if let Some(folder) = legacy_folder_from_cursor_marker(cursor) {
+        return Some(folder);
+    }
+    if let Some(link) = cursor.get_str(LEGACY_DELTA_LINK) {
+        if let Some(folder) = folder_from_delta_link(link) {
+            if folders.iter().any(|configured| configured == &folder) {
+                return Some(folder);
+            }
+        }
+    }
+    options
+        .legacy_folder()
+        .filter(|folder| folders.iter().any(|configured| configured == folder))
+}
+
+/// The recorded `legacy_folder` marker alone (no URL parsing).
+fn legacy_folder_from_cursor_marker(cursor: &Cursor) -> Option<String> {
+    cursor
+        .get_str(LEGACY_FOLDER_KEY)
+        .filter(|marker| !marker.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// The stored delta link for `folder`: its per-folder entry, else the
-/// legacy top-level `delta_link` while `folder` is the configured legacy
-/// `folder`.
-fn delta_link_for(cursor: &Cursor, folder: &str, legacy_folder: &str) -> Option<String> {
+/// legacy top-level `delta_link` when `folder` is the RESOLVED legacy
+/// owner (exact name match). An unresolved legacy link is served to
+/// no folder at all — never defaulted to inbox.
+fn delta_link_for(cursor: &Cursor, folder: &str, legacy_owner: Option<&str>) -> Option<String> {
     if let Some(link) = cursor.get_str(&folder_delta_path(folder)) {
         return Some(link.to_owned());
     }
-    if folder == legacy_folder {
+    if legacy_owner == Some(folder) {
         return cursor.get_str(LEGACY_DELTA_LINK).map(str::to_owned);
     }
     None
 }
 
 /// Commit one folder's delta link into the cursor. The legacy
-/// top-level link is dropped ONLY when writing the legacy folder's own
-/// per-folder link (i.e. the folder `options.folder`): dropping it on
-/// any folder's write would lose the legacy folder's delta position if
-/// a link-less folder commits first (sweep order is config order) and
-/// the process then crashes/errors before the legacy folder sweeps —
-/// restart would find no legacy-folder link and skip every change
-/// since the legacy position. While the legacy link still exists,
-/// `delta_link_for` keeps serving it to the legacy folder.
-fn set_folder_delta_link(cursor: &mut Cursor, folder: &str, legacy_folder: &str, link: &str) {
+/// top-level link is dropped ONLY when the resolved owner folder
+/// writes its own per-folder link: dropping it on any folder's write
+/// would lose the legacy folder's delta position if a link-less
+/// folder commits first (sweep order is config order) and the process
+/// then crashes/errors before the legacy folder sweeps — restart
+/// would find no legacy-folder link and skip every change since the
+/// legacy position. While the legacy link still exists,
+/// `delta_link_for` keeps serving it to the owner. The
+/// `legacy_folder` marker itself is kept after the migration.
+fn set_folder_delta_link(
+    cursor: &mut Cursor,
+    folder: &str,
+    legacy_owner: Option<&str>,
+    link: &str,
+) {
     cursor.set(&folder_delta_path(folder), link);
-    if folder == legacy_folder {
+    if legacy_owner == Some(folder) {
         cursor.remove(LEGACY_DELTA_LINK);
     }
 }
@@ -667,6 +815,7 @@ async fn snapshot_all_folders(
     ctx: &PluginContext,
     tokens: &mut Tokens,
     options: &GraphOptions,
+    legacy_owner: Option<&str>,
     cursor: &mut Cursor,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
 ) -> Result<String, PluginError> {
@@ -675,7 +824,7 @@ async fn snapshot_all_folders(
     for folder in options.folder_list() {
         staged += backfill_folder(ctx, tokens, options, &folder, Some(&snapshot_id), out).await?;
         let link = latest_delta_link(ctx, tokens, options, &folder).await?;
-        set_folder_delta_link(cursor, &folder, &options.folder, &link);
+        set_folder_delta_link(cursor, &folder, legacy_owner, &link);
     }
     if staged == 0 {
         // An all-empty mailbox stages no snapshot members, so the
@@ -704,6 +853,7 @@ async fn sweep_folder(
     tokens: &mut Tokens,
     options: &GraphOptions,
     folder: &str,
+    legacy_owner: Option<&str>,
     start_link: &str,
     cursor: &mut Cursor,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
@@ -747,7 +897,7 @@ async fn sweep_folder(
 
         if !items.is_empty() || !removals.is_empty() || next_delta.is_some() {
             let committed = next_delta.as_deref().map(|link| {
-                set_folder_delta_link(cursor, folder, &options.folder, link);
+                set_folder_delta_link(cursor, folder, legacy_owner, link);
                 cursor.clone()
             });
             // Removals are scoped to this folder: a message that just
@@ -780,17 +930,19 @@ async fn delta_sweep(
     ctx: &PluginContext,
     tokens: &mut Tokens,
     options: &GraphOptions,
+    legacy_owner: Option<&str>,
     cursor: &mut Cursor,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
 ) -> Result<(), PluginError> {
     let folders = options.folder_list();
     let links: Vec<Option<String>> = folders
         .iter()
-        .map(|folder| delta_link_for(cursor, folder, &options.folder))
+        .map(|folder| delta_link_for(cursor, folder, legacy_owner))
         .collect();
 
     if links.iter().all(|link| link.is_none()) {
-        let snapshot_id = snapshot_all_folders(ctx, tokens, options, cursor, out).await?;
+        let snapshot_id =
+            snapshot_all_folders(ctx, tokens, options, legacy_owner, cursor, out).await?;
         out.send(PluginOutput::SnapshotDone {
             instance: ctx.instance.clone(),
             snapshot_id,
@@ -804,12 +956,22 @@ async fn delta_sweep(
     for (folder, link) in folders.iter().zip(links) {
         match link {
             Some(link) => {
-                sweep_folder(ctx, tokens, options, folder, &link, cursor, out).await?;
+                sweep_folder(
+                    ctx,
+                    tokens,
+                    options,
+                    folder,
+                    legacy_owner,
+                    &link,
+                    cursor,
+                    out,
+                )
+                .await?;
             }
             None => {
                 backfill_folder(ctx, tokens, options, folder, None, out).await?;
                 let link = latest_delta_link(ctx, tokens, options, folder).await?;
-                set_folder_delta_link(cursor, folder, &options.folder, &link);
+                set_folder_delta_link(cursor, folder, legacy_owner, &link);
                 let batch = SyncBatch::new(
                     ctx.instance.clone(),
                     None,
@@ -837,6 +999,20 @@ mod tests {
             "folders": folders,
         }))
         .expect("options parse")
+    }
+
+    /// Options with an explicit `folder` line (legacy config).
+    fn options_with(folder: Option<&str>, folders: &[&str]) -> GraphOptions {
+        let mut json = serde_json::json!({
+            "tenant_id": "t-tenant",
+            "client_id": "c-client",
+            "graph_base": "https://graph.test",
+            "folders": folders,
+        });
+        if let Some(folder) = folder {
+            json["folder"] = serde_json::json!(folder);
+        }
+        serde_json::from_value(json).expect("options parse")
     }
 
     #[test]
@@ -932,19 +1108,24 @@ mod tests {
         cursor.set(LEGACY_DELTA_LINK, "legacy-inbox");
 
         assert_eq!(
-            delta_link_for(&cursor, "inbox", "inbox").as_deref(),
+            delta_link_for(&cursor, "inbox", Some("inbox")).as_deref(),
             Some("legacy-inbox"),
-            "legacy top-level link migrates for the legacy configured folder"
+            "legacy top-level link migrates for the resolved legacy owner"
         );
         assert_eq!(
-            delta_link_for(&cursor, "sentitems", "inbox"),
+            delta_link_for(&cursor, "sentitems", Some("inbox")),
             None,
             "other folders never borrow the legacy link"
+        );
+        assert_eq!(
+            delta_link_for(&cursor, "inbox", None),
+            None,
+            "an unresolved legacy link is served to no folder at all"
         );
 
         cursor.set("folders.inbox.delta_link", "inbox-link");
         assert_eq!(
-            delta_link_for(&cursor, "inbox", "inbox").as_deref(),
+            delta_link_for(&cursor, "inbox", Some("inbox")).as_deref(),
             Some("inbox-link"),
             "per-folder entry wins over the legacy link"
         );
@@ -956,7 +1137,7 @@ mod tests {
         cursor.set(LEGACY_DELTA_LINK, "legacy");
         cursor.set("folders.sentitems.delta_link", "sent-link");
 
-        set_folder_delta_link(&mut cursor, "inbox", "inbox", "inbox-link");
+        set_folder_delta_link(&mut cursor, "inbox", Some("inbox"), "inbox-link");
 
         assert_eq!(
             cursor.get_str("folders.inbox.delta_link"),
@@ -980,7 +1161,7 @@ mod tests {
         // A link-less folder ordered BEFORE the legacy folder commits
         // first. The legacy link must survive so a crash/error before
         // the legacy folder's own commit cannot lose its position.
-        set_folder_delta_link(&mut cursor, "sentitems", "inbox", "sent-link");
+        set_folder_delta_link(&mut cursor, "sentitems", Some("inbox"), "sent-link");
 
         assert_eq!(
             cursor.get_str("folders.sentitems.delta_link"),
@@ -992,13 +1173,13 @@ mod tests {
             "legacy inbox position survives a non-legacy folder's commit"
         );
         assert_eq!(
-            delta_link_for(&cursor, "inbox", "inbox").as_deref(),
+            delta_link_for(&cursor, "inbox", Some("inbox")).as_deref(),
             Some("legacy-inbox"),
             "restart still resolves the legacy folder from the top-level link"
         );
 
         // Once the legacy folder itself commits, the top-level link goes.
-        set_folder_delta_link(&mut cursor, "inbox", "inbox", "inbox-link");
+        set_folder_delta_link(&mut cursor, "inbox", Some("inbox"), "inbox-link");
         assert_eq!(
             cursor.get_str("folders.inbox.delta_link"),
             Some("inbox-link")
@@ -1006,6 +1187,144 @@ mod tests {
         assert!(
             cursor.get_str(LEGACY_DELTA_LINK).is_none(),
             "legacy link dropped once the legacy folder has its own link"
+        );
+    }
+
+    #[test]
+    fn folder_from_delta_link_parses_and_decodes() {
+        let base = "https://graph.test/v1.0/me";
+        assert_eq!(
+            folder_from_delta_link(&format!(
+                "{base}/mailFolders/archive/messages/delta?%24deltatoken=X"
+            )),
+            Some("archive".to_owned())
+        );
+        assert_eq!(
+            folder_from_delta_link(&format!("{base}/mailFolders/My%20Folder/messages/delta")),
+            Some("My Folder".to_owned()),
+            "percent-encoded segment decodes to the raw name"
+        );
+        assert_eq!(
+            folder_from_delta_link(&format!("{base}/mailFolders('arch%20ive')/messages/delta")),
+            Some("arch ive".to_owned()),
+            "OData-quoted names are tolerated"
+        );
+        assert_eq!(
+            folder_from_delta_link(&format!("{base}/messages/delta")),
+            None,
+            "no folder segment → no owner"
+        );
+        assert_eq!(
+            folder_from_delta_link(&format!("{base}/mailFolders//messages/delta")),
+            None,
+            "empty segment → no owner"
+        );
+    }
+
+    #[test]
+    fn legacy_folder_from_cursor_reads_marker_then_link_url() {
+        let mut cursor = Cursor::new();
+        assert_eq!(legacy_folder_from_cursor(&cursor), None);
+
+        cursor.set(
+            LEGACY_DELTA_LINK,
+            "https://graph.test/v1.0/me/mailFolders/archive/messages/delta?%24deltatoken=OLD",
+        );
+        assert_eq!(
+            legacy_folder_from_cursor(&cursor).as_deref(),
+            Some("archive"),
+            "without a marker the link URL names the owner"
+        );
+
+        cursor.set(LEGACY_FOLDER_KEY, "inbox");
+        assert_eq!(
+            legacy_folder_from_cursor(&cursor).as_deref(),
+            Some("inbox"),
+            "the recorded marker wins over the link URL"
+        );
+    }
+
+    #[test]
+    fn legacy_marker_wins_over_live_config_and_link_url() {
+        // The recorded owner is authoritative: neither the link's own
+        // URL (inbox) nor live config may re-file the legacy position.
+        let mut cursor = Cursor::new();
+        cursor.set(
+            LEGACY_DELTA_LINK,
+            "https://graph.test/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=OLD",
+        );
+        cursor.set(LEGACY_FOLDER_KEY, "archive");
+
+        let options = options_with(None, &["inbox", "archive"]);
+        let folders = options.folder_list();
+        assert_eq!(
+            resolve_legacy_folder(&cursor, &options, &folders).as_deref(),
+            Some("archive"),
+            "the marker beats the link URL and the config-less resolution"
+        );
+        assert_eq!(
+            delta_link_for(&cursor, "archive", Some("archive")).as_deref(),
+            Some("https://graph.test/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=OLD")
+        );
+        assert_eq!(delta_link_for(&cursor, "inbox", Some("archive")), None);
+    }
+
+    #[test]
+    fn legacy_link_url_resolves_archive_with_folder_dropped() {
+        // folders switched to [inbox, archive] and the `folder` line
+        // deleted: the link's own URL path still names its owner.
+        let mut cursor = Cursor::new();
+        cursor.set(
+            LEGACY_DELTA_LINK,
+            "https://graph.test/v1.0/me/mailFolders/archive/messages/delta?%24deltatoken=OLD",
+        );
+
+        let options = options_with(None, &["inbox", "archive"]);
+        let folders = options.folder_list();
+        assert_eq!(
+            resolve_legacy_folder(&cursor, &options, &folders).as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            delta_link_for(&cursor, "archive", Some("archive")).as_deref(),
+            Some("https://graph.test/v1.0/me/mailFolders/archive/messages/delta?%24deltatoken=OLD"),
+            "archive receives the legacy link"
+        );
+        assert_eq!(
+            delta_link_for(&cursor, "inbox", Some("archive")),
+            None,
+            "inbox never borrows archive's link"
+        );
+    }
+
+    #[test]
+    fn unresolved_legacy_link_is_not_handed_to_inbox() {
+        // The link names a folder that is not configured and the
+        // `folder` option is gone: the owner is unknown, and unknown
+        // must NOT fall back to inbox.
+        let mut cursor = Cursor::new();
+        cursor.set(
+            LEGACY_DELTA_LINK,
+            "https://graph.test/v1.0/me/mailFolders/whoelse/messages/delta?%24deltatoken=OLD",
+        );
+
+        let options = options_with(None, &["inbox"]);
+        let folders = options.folder_list();
+        let resolved = resolve_legacy_folder(&cursor, &options, &folders);
+        assert_eq!(resolved, None, "never default the owner to inbox");
+        assert_eq!(
+            delta_link_for(&cursor, "inbox", None),
+            None,
+            "the legacy link is served to no folder"
+        );
+
+        // Explicit `folder` config is still honored when it names a
+        // configured folder.
+        let options = options_with(Some("inbox"), &["inbox"]);
+        let folders = options.folder_list();
+        assert_eq!(
+            resolve_legacy_folder(&cursor, &options, &folders).as_deref(),
+            Some("inbox")
         );
     }
 }

@@ -42,6 +42,12 @@ struct FakeState {
     /// "My Folder" delta gains a new mail once set — used by the
     /// spaced-folder sync test's restart round.
     new_spacey_mail: AtomicBool,
+    /// Times the archive delta endpoint was queried with
+    /// `$deltaToken=latest`. The legacy-archive migration test forbids
+    /// any such fetch: archive must resume from the seeded legacy
+    /// token, not re-anchor its position at latest (which would skip
+    /// every provider change between the legacy link and now).
+    archive_latest_hits: AtomicUsize,
 }
 
 fn mail(id: &str, subject: &str, read: bool, importance: &str) -> serde_json::Value {
@@ -246,6 +252,11 @@ impl FakeGraph {
         }
         match folder {
             "archive" => {
+                if query.contains("deltaToken=latest") {
+                    self.state
+                        .archive_latest_hits
+                        .fetch_add(1, Ordering::SeqCst);
+                }
                 if self.state.moved_mail.load(Ordering::SeqCst) {
                     // m2 now lives in archive: Graph reports it as an
                     // upsert on archive's delta (plus the inbox sweep's
@@ -255,6 +266,21 @@ impl FakeGraph {
                         serde_json::json!({
                             "value": [mail("m2", "URGENT: vendor breach", false, "high")],
                             "@odata.deltaLink": link("AR3")
+                        })
+                        .to_string(),
+                    );
+                }
+                // The legacy-archive migration test seeds a cursor
+                // whose top-level delta_link carries this token: only
+                // a sweep that resumed from THAT link sees m5 — a
+                // fresh latest-anchor (or a wrong folder borrowing
+                // the link and getting an empty page) never does.
+                if query.contains("deltatoken=OLD-AR1") {
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [mail("m5", "found via the archive legacy link", false, "normal")],
+                            "@odata.deltaLink": link("AR4")
                         })
                         .to_string(),
                     );
@@ -1078,6 +1104,11 @@ async fn legacy_cursor_migrates_and_new_folder_backfills_without_reconcile() {
         stored.get_str("delta_link").is_none(),
         "legacy link removed on write"
     );
+    assert_eq!(
+        stored.get_str("legacy_folder"),
+        Some("inbox"),
+        "owner resolved from the link URL is recorded in the cursor"
+    );
     assert!(
         ingestor
             .store()
@@ -1264,6 +1295,11 @@ async fn legacy_link_survives_earlier_folder_commit_before_inbox_sweeps() {
     assert!(
         stored.get_str("delta_link").is_none(),
         "legacy key dropped only after the legacy folder committed"
+    );
+    assert_eq!(
+        stored.get_str("legacy_folder"),
+        Some("inbox"),
+        "the owner marker persists after the link itself migrated"
     );
 }
 
@@ -1562,4 +1598,150 @@ async fn syncs_folder_with_space_in_its_name() {
             .contains("MF3"),
         "the swept link commits under the raw cursor key"
     );
+}
+
+/// Regression (review finding 2, plugin side): a legacy single-folder
+/// cursor whose top-level `delta_link` walks `/mailFolders/archive/`
+/// must migrate to ARCHIVE after the config switched to
+/// folders=[inbox, archive] with the `folder` line deleted. The old
+/// code defaulted the legacy folder to "inbox", so archive's position
+/// was reset by an inbox-anchored backfill and the top-level link was
+/// handed to (or kept forever for) the wrong folder.
+#[tokio::test]
+async fn legacy_archive_link_migrates_to_archive_not_inbox() {
+    let server = FakeGraph::spawn();
+    let state = Arc::clone(&server.state);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // Legacy single-folder cursor: top-level delta_link for ARCHIVE.
+    let mut cursor = one_place_sdk::Cursor::new();
+    cursor.set(
+        "delta_link",
+        format!(
+            "{}/v1.0/me/mailFolders/archive/messages/delta?%24deltatoken=OLD-AR1",
+            server.base_url()
+        ),
+    );
+
+    // folders switched, `folder` option deleted (context_with never
+    // sets one) — simulating `folder = "archive"` removed after the
+    // upgrade to the `folders` list.
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        cursor,
+                        Some(&["inbox", "archive"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    // inbox (link-less) backfills + anchors its own latest link, then
+    // archive sweeps from the LEGACY link: only that token serves m5.
+    let mut saw_archive_legacy_mail = false;
+    let mut migrated = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !migrated {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no legacy-archive migration batches"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_none(), "migration path is incremental");
+                if batch
+                    .items
+                    .iter()
+                    .any(|i| i.key.native_id == "m5" && i.folder.as_deref() == Some("archive"))
+                {
+                    saw_archive_legacy_mail = true;
+                }
+                if let Some(c) = &batch.cursor {
+                    migrated = c
+                        .get_str("folders.archive.delta_link")
+                        .is_some_and(|l| l.contains("AR4"))
+                        && c.get_str("folders.inbox.delta_link").is_some();
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("legacy cursor must not trigger a full snapshot")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(
+        saw_archive_legacy_mail,
+        "archive swept its legacy delta (m5 only arrives for OLD-AR1), \
+         not a fresh backfill anchored at latest"
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // Archive never re-anchored: no `$deltaToken=latest` fetch for it.
+    assert_eq!(
+        state.archive_latest_hits.load(Ordering::SeqCst),
+        0,
+        "archive resumed from the legacy link, not a latest anchor"
+    );
+
+    // The stored cursor: both folders own their links, the legacy
+    // top-level key is gone (only the archive owner's write removes
+    // it), and the owner marker records archive for the host.
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    let archive_link = stored
+        .get_str("folders.archive.delta_link")
+        .expect("archive committed its swept link");
+    assert!(archive_link.contains("AR4"), "{archive_link}");
+    let inbox_link = stored
+        .get_str("folders.inbox.delta_link")
+        .expect("inbox backfilled and anchored its own link");
+    assert!(inbox_link.contains("A2"), "{inbox_link}");
+    assert!(
+        inbox_link.contains("/mailFolders/inbox/"),
+        "inbox walks its own link — archive's legacy link is not handed \
+         to inbox: {inbox_link}"
+    );
+    assert!(!inbox_link.contains("OLD-AR1"));
+    assert_eq!(
+        stored.get_str("legacy_folder"),
+        Some("archive"),
+        "the legacy owner is recorded in the cursor"
+    );
+    assert!(
+        stored.get_str("delta_link").is_none(),
+        "legacy top-level link migrated away"
+    );
+
+    // The legacy delta's mail landed under archive.
+    let m5 = ingestor
+        .store()
+        .get_item("work-mail", "m5")
+        .unwrap()
+        .expect("legacy archive delta mail landed");
+    assert_eq!(m5.folder.as_deref(), Some("archive"));
 }

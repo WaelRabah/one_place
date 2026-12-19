@@ -30,10 +30,12 @@ pub struct GraphOptions {
     /// Default 500.
     #[serde(default = "default_max_backfill")]
     pub max_backfill: usize,
-    /// Well-known folder name to mirror; default `inbox`. Used when
-    /// `folders` is empty (legacy single-folder config).
-    #[serde(default = "default_folder")]
-    pub folder: String,
+    /// Legacy single-folder option. When `folders` is non-empty it
+    /// supersedes `folder`. Unlike the historical serde default of
+    /// `"inbox"`, an absent or blank `folder` with `folders` configured
+    /// means "unknown" — see [`GraphOptions::legacy_folder`].
+    #[serde(default)]
+    pub folder: Option<String>,
     /// Mail folders to mirror. When non-empty this supersedes `folder`;
     /// entries are trimmed, blanks dropped, and duplicates removed in
     /// order.
@@ -42,15 +44,11 @@ pub struct GraphOptions {
 }
 
 impl GraphOptions {
-    /// Mail folders to mirror: `folders` (trimmed, blanks dropped,
-    /// de-duplicated preserving order) when it yields anything, else the
-    /// legacy single `folder`.
-    ///
-    /// Names containing `.` or `/` are skipped (with a warning): cursor
-    /// links are addressed by dotted path (`folders.{folder}.delta_link`),
-    /// so a dotted name would collide with / corrupt other folders'
-    /// entries, and a slashed name is not a single Graph path segment.
-    pub fn folder_list(&self) -> Vec<String> {
+    /// `folders` after trimming, dropping blanks, skipping names that
+    /// break cursor paths (with a warning), and de-duplicating in
+    /// order. The legacy `folder` fallback is NOT applied —
+    /// [`GraphOptions::folder_list`] does that.
+    fn configured_folders(&self) -> Vec<String> {
         fn usable(folder: &str) -> bool {
             !folder.is_empty() && !folder.contains('.') && !folder.contains('/')
         }
@@ -70,17 +68,59 @@ impl GraphOptions {
                 folders.push(folder.to_owned());
             }
         }
+        folders
+    }
+
+    /// The folder that owned the legacy single `folder` config (and so
+    /// any legacy top-level `delta_link` it left in the cursor): the
+    /// explicit `folder` option when set and non-blank; `Some("inbox")`
+    /// for a legacy single-folder config without a usable `folder`
+    /// option (the historical default); `None` once `folders` are
+    /// configured and `folder` was dropped — the owner is unknown and
+    /// must NOT be assumed to be `"inbox"`.
+    pub fn legacy_folder(&self) -> Option<String> {
+        if let Some(folder) = self
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+        {
+            return Some(folder.to_owned());
+        }
+        if self.configured_folders().is_empty() {
+            return Some("inbox".to_owned());
+        }
+        None
+    }
+
+    /// Mail folders to mirror: `folders` (trimmed, blanks dropped,
+    /// de-duplicated preserving order) when it yields anything, else the
+    /// legacy single `folder` (or `inbox` when it is absent/blank).
+    ///
+    /// Names containing `.` or `/` are skipped (with a warning): cursor
+    /// links are addressed by dotted path (`folders.{folder}.delta_link`),
+    /// so a dotted name would collide with / corrupt other folders'
+    /// entries, and a slashed name is not a single Graph path segment.
+    pub fn folder_list(&self) -> Vec<String> {
+        let mut folders = self.configured_folders();
         if folders.is_empty() {
-            let legacy = self.folder.trim();
-            if usable(legacy) {
-                folders.push(legacy.to_owned());
-            } else {
-                tracing::warn!(
-                    "graph-mail: legacy folder {:?} unusable \
-                     (contains '.' or '/'); falling back to 'inbox'",
-                    self.folder
-                );
-                folders.push("inbox".to_owned());
+            match self
+                .folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|legacy| !legacy.is_empty())
+            {
+                Some(legacy) if !legacy.contains('.') && !legacy.contains('/') => {
+                    folders.push(legacy.to_owned());
+                }
+                Some(legacy) => {
+                    tracing::warn!(
+                        "graph-mail: legacy folder {legacy:?} unusable \
+                         (contains '.' or '/'); falling back to 'inbox'"
+                    );
+                    folders.push("inbox".to_owned());
+                }
+                None => folders.push("inbox".to_owned()),
             }
         }
         folders
@@ -105,10 +145,6 @@ fn default_page_size() -> usize {
 
 fn default_max_backfill() -> usize {
     500
-}
-
-fn default_folder() -> String {
-    "inbox".to_owned()
 }
 
 /// OAuth scopes requested. Read-only v1: mail read + refresh tokens.
@@ -532,6 +568,42 @@ mod tests {
         // Legacy folder itself dotted → safe default.
         let opts = options(None, Some("my.folder"));
         assert_eq!(opts.folder_list(), vec!["inbox"]);
+    }
+
+    #[test]
+    fn legacy_folder_distinguishes_omitted_from_inbox() {
+        // Explicit folder: trimmed and honored.
+        assert_eq!(
+            options(None, Some(" archive ")).legacy_folder().as_deref(),
+            Some("archive")
+        );
+        // Folders configured + folder dropped or blank → unknown,
+        // NOT inbox: a dropped `folder` line must never re-file the
+        // legacy link under inbox.
+        assert_eq!(
+            options(Some(&["inbox", "archive"]), None).legacy_folder(),
+            None
+        );
+        assert_eq!(
+            options(Some(&["inbox"]), Some("   ")).legacy_folder(),
+            None,
+            "blank folder line reads as dropped"
+        );
+        // Legacy single-folder configs without a `folder` option keep
+        // the historical inbox default.
+        assert_eq!(
+            options(None, None).legacy_folder().as_deref(),
+            Some("inbox")
+        );
+        assert_eq!(
+            options(Some(&[]), None).legacy_folder().as_deref(),
+            Some("inbox")
+        );
+        assert_eq!(
+            options(Some(&["", "   "]), None).legacy_folder().as_deref(),
+            Some("inbox"),
+            "blanks-only folders config is still a legacy config"
+        );
     }
 
     #[test]
