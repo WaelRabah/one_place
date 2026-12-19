@@ -886,28 +886,43 @@ impl Store {
     /// from both counts (a conversation whose items are all dismissed
     /// therefore drops out entirely). `label` is any non-NULL
     /// `context_label` in the group, falling back to the conversation id.
-    pub fn conversations(&self, source: Option<&str>) -> Result<Vec<ConversationSummary>> {
+    /// Without a `source`, `enabled` is the same allowlist contract as
+    /// [`Store::page`]: `None` = all, `Some([])` = nothing, `Some(list)`
+    /// = those instances only.
+    pub fn conversations(
+        &self,
+        source: Option<&str>,
+        enabled: &Option<Vec<String>>,
+    ) -> Result<Vec<ConversationSummary>> {
         self.with_read(|conn| {
-            // `i.instance = COALESCE(?1, i.instance)`: the same optional-
-            // filter idiom `counts()` uses, one prepared statement.
-            let sql = "SELECT i.conversation_id,
-                              MAX(i.context_label) AS label,
-                              COUNT(*) AS total,
-                              SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
-                              COALESCE(SUM(i.attention), 0) AS attention,
-                              MAX(i.occurred_at) AS latest_ts
-                       FROM items i
-                       LEFT JOIN triage t
-                              ON t.instance = i.instance AND t.native_id = i.native_id
-                       WHERE i.conversation_id IS NOT NULL
-                         AND t.dismissed_at IS NULL
-                         AND i.instance = COALESCE(?1, i.instance)
-                       GROUP BY i.conversation_id
-                       ORDER BY latest_ts DESC, i.conversation_id ASC";
-            let mut stmt = conn.prepare(sql)?;
-            let param: Option<String> = source.map(str::to_owned);
+            let mut sql = String::from(
+                "SELECT i.conversation_id,
+                        MAX(i.context_label) AS label,
+                        COUNT(*) AS total,
+                        SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
+                        COALESCE(SUM(i.attention), 0) AS attention,
+                        MAX(i.occurred_at) AS latest_ts
+                 FROM items i
+                 LEFT JOIN triage t
+                        ON t.instance = i.instance AND t.native_id = i.native_id
+                 WHERE i.conversation_id IS NOT NULL
+                   AND t.dismissed_at IS NULL",
+            );
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            if let Some(source) = source {
+                sql.push_str(" AND i.instance = ?");
+                params.push(Box::new(source.to_owned()));
+            } else {
+                push_instance_filter(&mut sql, &mut params, "i.instance", enabled);
+            }
+            sql.push_str(
+                " GROUP BY i.conversation_id
+                  ORDER BY latest_ts DESC, i.conversation_id ASC",
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
             let mut summaries = Vec::new();
-            let mut rows = stmt.query(rusqlite::params![param])?;
+            let mut rows = stmt.query(&refs[..])?;
             while let Some(row) = rows.next()? {
                 let conversation_id: String = row.get(0)?;
                 let label: Option<String> = row.get(1)?;
@@ -2036,6 +2051,98 @@ mod tests {
         assert_eq!(convs[0].label, "#eng");
 
         // Re-running migrations stays a no-op (idempotent).
+        store.run_migrations().expect("re-run");
+        let n: i64 = store
+            .with_read(|c| {
+                c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                    .map_err(Error::Sqlite)
+            })
+            .expect("count");
+        assert_eq!(n, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn migration_0003_applies_on_slack_0002_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("slack0002.sqlite3");
+
+        // Build a DB exactly as Slack's 0002 left it: versions 1 and 2
+        // recorded, conversation columns present, no mail columns yet.
+        // A legacy mail row predates the folder column.
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 )",
+            )
+            .expect("bootstrap");
+            conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+                .expect("0001");
+            conn.execute_batch(include_str!("../migrations/0002_conversations.sql"))
+                .expect("0002 conversations");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at)
+                 VALUES (1, '2026-01-01T00:00:00.000Z'), (2, '2026-01-02T00:00:00.000Z')",
+                [],
+            )
+            .expect("record 0001+0002");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md,
+                                    conversation_id, context_label,
+                                    occurred_at, first_seen_at)
+                 VALUES ('slack', 's1', 'message', 'Wael', 'chat', 'body',
+                         'C1', '#eng', '2026-01-01T00:00:00.000Z',
+                         '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("slack row");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md,
+                                    occurred_at, first_seen_at)
+                 VALUES ('work-mail', 'm1', 'mail', 'Dana', 'legacy mail', 'body',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("legacy mail row");
+        }
+
+        // Reopening through the store applies 0003 on top: mail columns
+        // appear, the legacy mail row is backfilled to inbox, and the
+        // Slack conversation row is untouched.
+        let store = Store::open(Some(&path)).expect("open applies 0003");
+        let slack = store.get_item("slack", "s1").expect("get").expect("row");
+        assert_eq!(slack.conversation_id.as_deref(), Some("C1"));
+        assert_eq!(slack.context_label.as_deref(), Some("#eng"));
+        assert_eq!(slack.folder, None, "non-mail stays folderless");
+
+        let mail = store
+            .get_item("work-mail", "m1")
+            .expect("get")
+            .expect("row survives");
+        assert_eq!(
+            mail.folder.as_deref(),
+            Some("inbox"),
+            "pre-0003 mail was inbox-only"
+        );
+        assert!(mail.recipients.is_empty());
+        assert!(mail.attachments.is_empty());
+
+        // New mail-tagged writes round-trip through the 0003 columns, and
+        // re-running migrations stays a no-op (idempotent).
+        let mut fresh = item("work-mail", "m2", "fresh mail");
+        fresh.kind = EventKind::Mail;
+        fresh.folder = Some("sentitems".into());
+        fresh.recipients = vec!["Pat Doe".into()];
+        write(&store, &fresh, 1);
+        let row = store
+            .get_item("work-mail", "m2")
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.folder.as_deref(), Some("sentitems"));
+        assert_eq!(row.recipients, vec!["Pat Doe".to_owned()]);
+
         store.run_migrations().expect("re-run");
         let n: i64 = store
             .with_read(|c| {

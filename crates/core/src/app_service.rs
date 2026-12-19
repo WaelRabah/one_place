@@ -94,9 +94,14 @@ impl AppService {
 
     /// Conversation roll-ups, optionally restricted to one source
     /// instance: latest activity first, unread/attention counts per
-    /// conversation (dismissed items excluded).
-    pub fn conversations(&self, source: Option<&str>) -> Result<Vec<ConversationSummary>> {
-        self.inner.store.conversations(source)
+    /// conversation (dismissed items excluded). `enabled` is the unified-
+    /// view allowlist (ignored when `source` names a single instance).
+    pub fn conversations(
+        &self,
+        source: Option<&str>,
+        enabled: &Option<Vec<String>>,
+    ) -> Result<Vec<ConversationSummary>> {
+        self.inner.store.conversations(source, enabled)
     }
 
     pub fn thread_for(&self, instance: &str, native_id: &str) -> Result<Vec<ItemRow>> {
@@ -314,14 +319,29 @@ mod tests {
         feed(&ing, "slack", vec![parent, reply, other]);
 
         // conversations(): one summary per conversation, latest first.
-        let summaries = service.conversations(Some("slack")).unwrap();
+        let summaries = service.conversations(Some("slack"), &None).unwrap();
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].conversation_id, "C2");
         assert_eq!(summaries[0].label, "C2", "no context_label -> id fallback");
         assert_eq!(summaries[1].conversation_id, "C1");
         assert_eq!(summaries[1].label, "#eng");
         assert_eq!(summaries[1].unread, 2);
-        assert!(service.conversations(Some("nope")).unwrap().is_empty());
+        assert!(service
+            .conversations(Some("nope"), &None)
+            .unwrap()
+            .is_empty());
+        // Unified view respects the enabled allowlist; empty means none.
+        assert_eq!(
+            service
+                .conversations(None, &Some(vec!["slack".to_owned()]))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(service
+            .conversations(None, &Some(Vec::new()))
+            .unwrap()
+            .is_empty());
 
         // page() carries the conversation filter through.
         let c1 = service
@@ -343,7 +363,7 @@ mod tests {
             .mark_thread_read(&ItemKey::new("slack", "C1:1000"))
             .unwrap();
         assert!(matches!(events.try_recv(), Ok(HostEvent::InboxChanged)));
-        let after = service.conversations(Some("slack")).unwrap();
+        let after = service.conversations(Some("slack"), &None).unwrap();
         let c1_after = after
             .iter()
             .find(|c| c.conversation_id == "C1")
