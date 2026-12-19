@@ -96,6 +96,10 @@ pub struct GitHubOptions {
     /// Page size for notification listing; default 50, max 100.
     #[serde(default = "default_page_size")]
     pub page_size: u32,
+    /// Fetch check-run failure details for CI notifications
+    /// (one extra request per CI item). Default off.
+    #[serde(default)]
+    pub enrich_ci: bool,
 }
 
 fn default_poll_secs() -> u64 {
@@ -112,6 +116,7 @@ impl Default for GitHubOptions {
             base_url: None,
             poll_secs: default_poll_secs(),
             page_size: default_page_size(),
+            enrich_ci: false,
         }
     }
 }
@@ -125,8 +130,10 @@ impl GitHubOptions {
     }
 }
 
-/// Map one raw notification to the normalized item.
-pub fn map_notification(instance: &str, raw: &RawNotification) -> Item {
+/// Map one raw notification to the normalized item. When `enrich_ci` is
+/// on, CI items carry their subject URL inside the body as a marker for
+/// the enrichment pass (which replaces the body with the real summary).
+pub fn map_notification(instance: &str, raw: &RawNotification, enrich_ci: bool) -> Item {
     let kind = kind_of(&raw.reason, &raw.subject.subject_type);
     let mut item = Item::new(ItemKey::new(instance, raw.id.clone()), kind);
     item.actor = raw.repository.full_name.clone();
@@ -140,6 +147,9 @@ pub fn map_notification(instance: &str, raw: &RawNotification) -> Item {
     item.occurred_at = raw.updated_at;
     item.source_unread = raw.unread;
     item.attention = reason_is_attention(&raw.reason);
+    if enrich_ci && item.kind == EventKind::Ci {
+        item.body = one_place_sdk::item::Body::plain(format!("subject-url:{}", raw.subject.url));
+    }
     item
 }
 
@@ -166,9 +176,14 @@ mod tests {
         .unwrap()
     }
 
+    #[allow(clippy::needless_borrows_for_generic_args)]
+    fn map(raw: &RawNotification) -> Item {
+        map_notification("github-work", raw, false)
+    }
+
     #[test]
     fn maps_review_request_with_attention_and_html_url() {
-        let item = map_notification("github-work", &fixture());
+        let item = map(&fixture());
         assert_eq!(item.kind, EventKind::Review);
         assert!(item.attention, "review_requested needs you");
         assert!(item.source_unread);
@@ -206,7 +221,7 @@ mod tests {
                     html_url: "https://github.com/acme/platform".into(),
                 },
             };
-            let item = map_notification("gh", &raw);
+            let item = map_notification("gh", &raw, false);
             assert_eq!(item.kind, kind, "{reason}/{subject_type}");
             assert_eq!(item.attention, attention, "{reason}/{subject_type}");
         }
@@ -249,6 +264,7 @@ mod tests {
             base_url: Some("https://ghe.acme.io/".into()),
             poll_secs: 30,
             page_size: 25,
+            enrich_ci: true,
         };
         assert_eq!(ghe.api_base(), "https://ghe.acme.io/api/v3");
     }

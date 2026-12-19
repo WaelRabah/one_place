@@ -7,12 +7,14 @@
 //! Tokens are pasted once and stored in the OS keychain; polling is
 //! read-only (the plugin never marks notifications read).
 
+pub mod ci;
 pub mod model;
 
 use std::time::Duration;
 
 use one_place_sdk::auth::{AuthPrompt, PluginContext};
 use one_place_sdk::cursor::Cursor;
+use one_place_sdk::item::EventKind;
 use one_place_sdk::{
     new_snapshot_id, Control, ControlMsg, Manifest, PluginError, PluginOutput, SourcePlugin,
     SyncBatch, SyncState,
@@ -243,8 +245,12 @@ async fn sync_pages(
         }
         let items: Vec<one_place_sdk::item::Item> = body
             .iter()
-            .map(|raw| model::map_notification(&ctx.instance, raw))
+            .map(|raw| model::map_notification(&ctx.instance, raw, options.enrich_ci))
             .collect();
+        let mut items = items;
+        if options.enrich_ci && items.iter().any(|item| item.kind == EventKind::Ci) {
+            ci::enrich_ci_items(ctx, &ctx.http, token, options, &mut items).await;
+        }
         let is_last_page = (body.len() as u32) < options.page_size;
         if let Some(etag) = new_etag.clone() {
             cursor.set("etag", etag);
