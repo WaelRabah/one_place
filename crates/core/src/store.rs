@@ -16,7 +16,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 /// Applied migrations, in order. `include_str!` pins each at build time.
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
-    (2, include_str!("../migrations/0002_item_mail_fields.sql")),
+    (2, include_str!("../migrations/0002_conversations.sql")),
+    (3, include_str!("../migrations/0003_item_mail_fields.sql")),
 ];
 
 const SERVICE_SUBDIR: &str = "one-place";
@@ -666,6 +667,24 @@ impl Store {
         detail: Option<&str>,
     ) -> Result<()> {
         self.with_tx(|tx| set_source_health(tx, instance, state, detail))
+    }
+
+    /// Stamp this instance's pre-mail-fields rows (folder still NULL) with
+    /// the legacy single-folder plugin's configured folder. Migration
+    /// 0003 deliberately leaves legacy mail folders NULL — the legacy
+    /// `folder` option could name any folder, not just `inbox` — so the
+    /// app backfills from config at open. Only NULL-folder mail rows of
+    /// this instance are touched; returns rows changed (repeat calls
+    /// after a successful backfill are no-ops).
+    pub fn backfill_legacy_mail_folder(&self, instance: &str, folder: &str) -> Result<usize> {
+        self.with_tx(|tx| {
+            let n = tx.execute(
+                "UPDATE items SET folder = ?1
+                 WHERE instance = ?2 AND kind = 'mail' AND folder IS NULL",
+                rusqlite::params![folder, instance],
+            )?;
+            Ok(n)
+        })
     }
 }
 
@@ -1583,33 +1602,139 @@ mod tests {
     }
 
     #[test]
-    fn migration_0002_backfills_pre_existing_mail_to_inbox() {
+    fn migration_0003_leaves_pre_existing_mail_folder_null() {
         let (_dir, store) = store();
         let mut legacy = item("work-mail", "old1", "legacy");
         legacy.kind = EventKind::Mail;
-        // Simulate a pre-0002 row: written without a folder.
+        // A pre-0003 row: written without a folder.
         legacy.folder = None;
         write(&store, &legacy, 1);
         let mut slack = item("slack-acme", "s1", "chat");
         slack.folder = None;
         write(&store, &slack, 1);
 
-        // The exact backfill statement shipped in migration 0002, applied
-        // the way run_migrations would (as part of that script).
-        store
-            .with_tx(|tx| {
-                tx.execute(
-                    "UPDATE items SET folder = 'inbox' WHERE kind = 'mail' AND folder IS NULL",
-                    [],
-                )
-                .map_err(Error::Sqlite)
-            })
-            .expect("backfill");
-
+        // The migration ships no UPDATE — folder stays NULL as the
+        // unknown legacy state; the app backfills it from the legacy
+        // `folder` config option at open (backfill_legacy_mail_folder).
         let row = store.get_item("work-mail", "old1").unwrap().unwrap();
-        assert_eq!(row.folder.as_deref(), Some("inbox"));
+        assert_eq!(row.folder, None, "legacy mail keeps a NULL folder");
         let row = store.get_item("slack-acme", "s1").unwrap().unwrap();
         assert_eq!(row.folder, None, "non-mail rows stay folderless");
+    }
+
+    #[test]
+    fn legacy_mail_folder_backfill_scopes_to_instance_mail_and_null() {
+        let (_dir, store) = store();
+        let mut legacy = item("work-mail", "old1", "legacy");
+        legacy.kind = EventKind::Mail;
+        legacy.folder = None;
+        write(&store, &legacy, 1);
+        let mut already = item("work-mail", "m2", "already filed");
+        already.kind = EventKind::Mail;
+        already.folder = Some("archive".into());
+        write(&store, &already, 1);
+        let mut other_inst = item("other-mail", "old1", "legacy elsewhere");
+        other_inst.kind = EventKind::Mail;
+        other_inst.folder = None;
+        write(&store, &other_inst, 1);
+        let mut slack = item("work-mail", "s1", "chat, not mail");
+        slack.folder = None;
+        write(&store, &slack, 1);
+
+        let n = store
+            .backfill_legacy_mail_folder("work-mail", "archive")
+            .unwrap();
+        assert_eq!(n, 1, "only this instance's NULL-folder mail rows");
+        let row = store.get_item("work-mail", "old1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("archive"));
+        let row = store.get_item("work-mail", "m2").unwrap().unwrap();
+        assert_eq!(
+            row.folder.as_deref(),
+            Some("archive"),
+            "rows already foldered are untouched"
+        );
+        let row = store.get_item("other-mail", "old1").unwrap().unwrap();
+        assert_eq!(row.folder, None, "other instances untouched");
+        let row = store.get_item("work-mail", "s1").unwrap().unwrap();
+        assert_eq!(row.folder, None, "non-mail rows untouched");
+
+        // Idempotent: the NULLs are gone, a repeat stamps nothing.
+        let n = store
+            .backfill_legacy_mail_folder("work-mail", "inbox")
+            .unwrap();
+        assert_eq!(n, 0);
+        let row = store.get_item("work-mail", "old1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("archive"));
+    }
+
+    #[test]
+    fn open_from_v1_applies_conversations_and_mail_migrations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("t.sqlite3");
+        // A database initialized as migration 0001 only, with one
+        // pre-upgrade mail row and one non-mail row (minimal columns).
+        {
+            let conn = rusqlite::Connection::open(&path).expect("raw open");
+            conn.execute_batch(MIGRATIONS[0].1).expect("0001");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 )",
+            )
+            .expect("schema_migrations table");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at)
+                 VALUES (1, '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("record v1");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md,
+                                    body_md, occurred_at, first_seen_at)
+                 VALUES ('work-mail', 'old1', 'mail', 'a', 'legacy', 'body',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("legacy mail row");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md,
+                                    body_md, occurred_at, first_seen_at)
+                 VALUES ('slack-acme', 's1', 'message', 'a', 'chat', 'body',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("legacy chat row");
+        }
+
+        // Reopening through the store applies 0002 + 0003 cleanly.
+        let store = Store::open(Some(&path)).expect("open migrates v1 db");
+        let versions: Vec<i64> = store
+            .with_read(|c| {
+                let mut stmt =
+                    c.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, i64>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("versions");
+        assert_eq!(versions, vec![1, 2, 3]);
+
+        // Pre-existing rows keep working, with NULL legacy folders.
+        let row = store.get_item("work-mail", "old1").unwrap().unwrap();
+        assert_eq!(row.folder, None, "0003 leaves legacy folder NULL");
+        assert!(row.recipients.is_empty() && row.attachments.is_empty());
+        let row = store.get_item("slack-acme", "s1").unwrap().unwrap();
+        assert_eq!(row.folder, None);
+
+        // New rows can use the conversation + mail columns together.
+        let mut mail = item("work-mail", "new1", "fresh");
+        mail.kind = EventKind::Mail;
+        mail.folder = Some("inbox".into());
+        write(&store, &mail, 1);
+        let row = store.get_item("work-mail", "new1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("inbox"));
     }
 
     #[test]

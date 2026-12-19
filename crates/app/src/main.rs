@@ -82,6 +82,40 @@ fn load_or_seed_config() -> Config {
     config
 }
 
+/// Legacy single-folder graph-mail sources and the folder their
+/// pre-multi-folder rows belong under: the source's legacy `folder`
+/// option (trimmed), defaulting to `inbox` when absent or blank.
+/// Migration 0003 leaves legacy mail folders NULL because SQL cannot
+/// know this value; `App::new` backfills from here at open.
+fn legacy_graph_mail_folders(config: &Config) -> Vec<(String, String)> {
+    config
+        .sources
+        .iter()
+        .filter(|(_, source)| source.plugin == "graph-mail")
+        .map(|(instance, source)| {
+            let folder = source
+                .options
+                .get("folder")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|folder| !folder.is_empty())
+                .unwrap_or("inbox");
+            (instance.clone(), folder.to_owned())
+        })
+        .collect()
+}
+
+/// Stamp NULL-folder legacy mail rows with each graph-mail source's
+/// legacy folder. Best effort per source: a failure logs and moves on,
+/// since the next sync's upserts carry real folders anyway.
+fn backfill_legacy_mail_folders(store: &Store, config: &Config) {
+    for (instance, folder) in legacy_graph_mail_folders(config) {
+        if let Err(e) = store.backfill_legacy_mail_folder(&instance, &folder) {
+            tracing::warn!(error = %e, instance, folder, "legacy mail folder backfill failed");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -256,6 +290,10 @@ impl App {
         let supervisor = Arc::new(supervisor);
 
         let config = load_or_seed_config();
+        // Legacy mail rows kept a NULL folder through migration 0003;
+        // stamp each graph-mail instance's with its configured legacy
+        // folder now that the config is known.
+        backfill_legacy_mail_folders(app.store(), &config);
         let dark = config.ui.theme.as_deref() == Some("dark");
         let reduced_motion = config.ui.reduced_motion.unwrap_or(false);
 
@@ -2573,7 +2611,7 @@ fn humanize_size(bytes: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{humanize_size, parse_options_fields, App};
+    use super::{humanize_size, legacy_graph_mail_folders, parse_options_fields, App};
     use crate::{AppService, Store, Supervisor};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -2666,6 +2704,49 @@ mod tests {
             Some(45)
         );
         assert_eq!(table.len(), 4, "the empty pair is skipped");
+    }
+
+    #[test]
+    fn legacy_graph_mail_folders_come_from_legacy_folder_option() {
+        use one_place_core::config::{Config, SourceConfig};
+        fn source(plugin: &str, options: toml::Table) -> SourceConfig {
+            SourceConfig {
+                plugin: plugin.to_owned(),
+                enabled: true,
+                options,
+            }
+        }
+        let mut custom = toml::Table::new();
+        custom.insert("folder".into(), " archive ".into());
+        let mut blank = toml::Table::new();
+        blank.insert("folder".into(), "  ".into());
+        let mut sources: BTreeMap<String, SourceConfig> = BTreeMap::new();
+        // Default: no legacy folder option -> inbox.
+        sources.insert(
+            "mail-default".into(),
+            source("graph-mail", Default::default()),
+        );
+        // Custom legacy folder (trimmed) wins over the default.
+        sources.insert("mail-custom".into(), source("graph-mail", custom));
+        // Blank/whitespace-only option falls back to inbox.
+        sources.insert("mail-blank".into(), source("graph-mail", blank));
+        // Non-graph-mail plugins never participate, folder option or not.
+        let mut slack_opts = toml::Table::new();
+        slack_opts.insert("folder".into(), "inbox".into());
+        sources.insert("slack-acme".into(), source("slack", slack_opts));
+
+        let config = Config {
+            sources,
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy_graph_mail_folders(&config),
+            vec![
+                ("mail-blank".to_owned(), "inbox".to_owned()),
+                ("mail-custom".to_owned(), "archive".to_owned()),
+                ("mail-default".to_owned(), "inbox".to_owned()),
+            ]
+        );
     }
 
     #[test]
