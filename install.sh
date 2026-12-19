@@ -25,8 +25,8 @@ REPO="WaelRabah/one_place"
 APP_NAME="One Place"
 DEST_DIR="${ONE_PLACE_DEST:-/Applications}"
 
-log()  { printf '==> %s\n' "$1"; }
-die()  { printf 'error: %s\n' "$1" >&2; exit 1; }
+log() { printf '==> %s\n' "$1"; }
+die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 
 # --- GitHub credentials (needed while the repo is private) ------------------
 # GH_TOKEN / GITHUB_TOKEN / the gh CLI, whichever is available; harmless
@@ -38,12 +38,24 @@ if [ -z "$token" ] && command -v gh >/dev/null 2>&1; then
 fi
 [ -n "$token" ] && auth_header="Authorization: Bearer $token"
 
-# curl with the auth header attached when we have a token.
-gh_curl() {
+# curl for GitHub JSON APIs, authenticated when we have a token.
+api_curl() {
     if [ -n "$auth_header" ]; then
-        curl -fSL --progress-bar -H "$auth_header" "$@"
+        curl -fsSL -H "$auth_header" "$@"
     else
-        curl -fSL --progress-bar "$@"
+        curl -fsSL "$@"
+    fi
+}
+
+# Download a release asset: via the API asset endpoint when
+# authenticated (the only route that works for private repos), via
+# the public browser URL otherwise.
+asset_curl() { # $1 api asset url   $2 browser url   $3 destination
+    if [ -n "$token" ]; then
+        curl -fsL --progress-bar -H "$auth_header" \
+            -H "Accept: application/octet-stream" "$1" -o "$3"
+    else
+        curl -fSL --progress-bar "$2" -o "$3"
     fi
 }
 
@@ -53,34 +65,60 @@ command -v hdiutil >/dev/null 2>&1 || die "hdiutil not found."
 [ -d "$DEST_DIR" ] || die "destination directory $DEST_DIR does not exist."
 [ -w "$DEST_DIR" ] || die "no write permission for $DEST_DIR (try with sudo, or set ONE_PLACE_DEST)."
 
-# --- resolve the release tag --------------------------------------------------
+tmp=$(mktemp -d)
+trap 'hdiutil detach "${mount_dir:-}" -quiet >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+
+# --- resolve the release tag -------------------------------------------------
 if [ -n "${ONE_PLACE_VERSION:-}" ]; then
     tag="$ONE_PLACE_VERSION"
 else
     log "looking up the latest release of $REPO"
-    tag=$(gh_curl -s "https://api.github.com/repos/$REPO/releases/latest" \
-        | tr ',' '\n' | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    tag=$(api_curl "https://api.github.com/repos/$REPO/releases/latest" \
+        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
     [ -n "$tag" ] || die "could not resolve the latest release (rate-limited, or a private repo without a token? set GH_TOKEN, or ONE_PLACE_VERSION to a tag)."
 fi
 log "release: $tag"
 
-# --- find the DMG asset URL ----------------------------------------------------
+# --- find the DMG asset ------------------------------------------------------
+# The API returns pretty-printed JSON; each asset block carries its
+# "url" (API endpoint), "name" and "browser_download_url" in order.
+# This awk walk pairs them and prints: the API url, the browser url,
+# and the file name — for the asset whose name matches $2.
+find_asset() { # $1 release.json path   $2 file-name match (regex)
+    awk -v want="$2" '
+        /"url": .*releases\/assets\// {
+            api = $0; sub(/.*"url": *"/, "", api); sub(/".*/, "", api)
+        }
+        /"name":/ {
+            nm = $0; sub(/.*"name": *"/, "", nm); sub(/".*/, "", nm)
+        }
+        /"browser_download_url":/ {
+            br = $0; sub(/.*"browser_download_url": *"/, "", br); sub(/".*/, "", br)
+            if (nm ~ want) { print api; print br; print nm; exit }
+        }
+    ' "$1"
+}
+
 log "locating the macOS DMG"
-dmg_url=$(gh_curl -s "https://api.github.com/repos/$REPO/releases/tags/$tag" \
-    | tr ',' '\n' | grep -o 'https://[^"]*\.dmg' | head -n 1)
-[ -n "$dmg_url" ] || die "no DMG asset found on release $tag."
+release_json="$tmp/release.json"
+api_curl "https://api.github.com/repos/$REPO/releases/tags/$tag" > "$release_json"
+dmg_urls=$(find_asset "$release_json" '\.dmg$')
+[ -n "$dmg_urls" ] || die "no DMG asset found on release $tag."
+dmg_api_url=$(printf '%s\n' "$dmg_urls" | sed -n 1p)
+dmg_browser_url=$(printf '%s\n' "$dmg_urls" | sed -n 2p)
+dmg_name=$(printf '%s\n' "$dmg_urls" | sed -n 3p)
 
-# --- download, mount, install ------------------------------------------------
-tmp=$(mktemp -d)
-trap 'hdiutil detach "$mount_dir" -quiet >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+# --- download, verify, install ------------------------------------------------
+log "downloading $dmg_name"
+dmg_file="$tmp/$dmg_name"
+asset_curl "$dmg_api_url" "$dmg_browser_url" "$dmg_file"
 
-log "downloading $dmg_url"
-dmg_file="$tmp/$(basename "$dmg_url")"
-gh_curl -o "$dmg_file" "$dmg_url"
-
-log "verifying checksum (when the release ships one)"
-shasums_url="$(dirname "$dmg_url")/SHASUMS256.txt"
-if gh_curl -s -o "$tmp/SHASUMS256.txt" "$shasums_url"; then
+sums_urls=$(find_asset "$release_json" '^SHASUMS256\.txt$')
+if [ -n "$sums_urls" ]; then
+    log "verifying SHA-256"
+    sums_api_url=$(printf '%s\n' "$sums_urls" | sed -n 1p)
+    sums_browser_url=$(printf '%s\n' "$sums_urls" | sed -n 2p)
+    asset_curl "$sums_api_url" "$sums_browser_url" "$tmp/SHASUMS256.txt"
     (cd "$tmp" && shasum -a 256 -c SHASUMS256.txt >/dev/null 2>&1) \
         || die "checksum mismatch for the downloaded DMG."
 fi
