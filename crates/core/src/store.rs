@@ -14,9 +14,12 @@ use one_place_sdk::{SyncState, MAX_BATCH_ITEMS};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// Applied migrations, in order. `include_str!` pins each at build time.
+/// Version 2 is intentionally absent: the conversations migration number
+/// is reserved for the feature that ships it (the columns were dead
+/// schema in this PR), so 0003 keeps its base-aligned number and the
+/// gap at 2 is deliberate.
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
-    (2, include_str!("../migrations/0002_conversations.sql")),
     (3, include_str!("../migrations/0003_item_mail_fields.sql")),
 ];
 
@@ -1668,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn open_from_v1_applies_conversations_and_mail_migrations() {
+    fn open_from_v1_applies_mail_migration() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("t.sqlite3");
         // A database initialized as migration 0001 only, with one
@@ -1707,7 +1710,8 @@ mod tests {
             .expect("legacy chat row");
         }
 
-        // Reopening through the store applies 0002 + 0003 cleanly.
+        // Reopening through the store applies 0003 cleanly (version 2 is
+        // reserved for the conversations feature and skipped here).
         let store = Store::open(Some(&path)).expect("open migrates v1 db");
         let versions: Vec<i64> = store
             .with_read(|c| {
@@ -1719,7 +1723,7 @@ mod tests {
                 Ok(rows)
             })
             .expect("versions");
-        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(versions, vec![1, 3], "version 2 is deliberately absent");
 
         // Pre-existing rows keep working, with NULL legacy folders.
         let row = store.get_item("work-mail", "old1").unwrap().unwrap();
@@ -1728,7 +1732,7 @@ mod tests {
         let row = store.get_item("slack-acme", "s1").unwrap().unwrap();
         assert_eq!(row.folder, None);
 
-        // New rows can use the conversation + mail columns together.
+        // New rows can use the mail columns.
         let mut mail = item("work-mail", "new1", "fresh");
         mail.kind = EventKind::Mail;
         mail.folder = Some("inbox".into());
