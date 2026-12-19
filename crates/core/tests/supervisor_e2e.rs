@@ -66,11 +66,11 @@ impl Harness {
     }
 
     fn total(&self) -> u64 {
-        self.app.counts(None).unwrap().total
+        self.app.counts(None, &None).unwrap().total
     }
 
     fn unread(&self) -> u64 {
-        self.app.counts(None).unwrap().unread
+        self.app.counts(None, &None).unwrap().unread
     }
 }
 

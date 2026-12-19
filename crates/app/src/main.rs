@@ -39,6 +39,7 @@ const PAGE_SIZE: u32 = 100;
 const PALETTE_INPUT_ID: &str = "palette-input";
 const AUTH_INPUT_ID: &str = "auth-input";
 const SEARCH_INPUT_ID: &str = "search-input";
+const SETTINGS_INSTANCE_INPUT_ID: &str = "settings-instance-input";
 
 /// Plugins the Add-source form can create (registry ids).
 const KNOWN_PLUGINS: &[&str] = &["github", "gitlab", "slack", "graph-mail", "mock"];
@@ -86,7 +87,10 @@ fn load_or_seed_config() -> Config {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Key { key: Key, command: bool },
+    Key {
+        key: Key,
+        command: bool,
+    },
     Tick,
     Host(HostEvent),
     SelectSource(Option<String>),
@@ -107,6 +111,8 @@ enum Message {
     PaletteExecute,
     // Settings (step 16).
     ToggleSettings,
+    /// Open Settings (never toggle-close) and focus the add-source form.
+    OpenSettingsAddSource,
     SettingsToggleSource(String),
     SettingsRemoveSource(String),
     SettingsPickPlugin(String),
@@ -140,6 +146,7 @@ enum CommandAction {
     ToggleTheme,
     ToggleMotion,
     ToggleSettings,
+    OpenSettingsAddSource,
     ToggleSearch,
     ToggleSidebar,
     ToggleDetail,
@@ -299,7 +306,7 @@ impl App {
     fn page_query(&self) -> PageQuery {
         PageQuery {
             instance: self.source.clone(),
-            enabled_instances: self.enabled_instance_names(),
+            enabled_instances: self.enabled_instance_filter(),
             kind: self.kind_filter,
             unread_only: self.unread_only,
             attention_only: false,
@@ -318,6 +325,15 @@ impl App {
             .filter(|(_, s)| s.enabled)
             .map(|(name, _)| name.clone())
             .collect()
+    }
+
+    /// The unified-view allowlist handed to the store. Always `Some`:
+    /// the app means the filter, so `Some(vec![])` (every source
+    /// disabled, or none configured) correctly shows nothing instead
+    /// of the store's unfiltered `None` default. An explicit source
+    /// selection bypasses it in the store.
+    fn enabled_instance_filter(&self) -> Option<Vec<String>> {
+        Some(self.enabled_instance_names())
     }
 
     /// Re-query everything the UI shows. Cheap, indexed, and the single
@@ -348,13 +364,14 @@ impl App {
 
     fn reload(&mut self) {
         if self.searching && !self.search_input.trim().is_empty() {
-            match self.app.search(self.search_input.trim(), 200) {
+            // The store filters disabled instances in SQL, before the
+            // limit — no post-filtering that could starve results.
+            match self.app.search(
+                self.search_input.trim(),
+                &self.enabled_instance_filter(),
+                200,
+            ) {
                 Ok(rows) => {
-                    let enabled = self.enabled_instance_names();
-                    let rows: Vec<ItemRow> = rows
-                        .into_iter()
-                        .filter(|r| enabled.iter().any(|e| e == &r.instance))
-                        .collect();
                     if self.selected >= rows.len() {
                         self.selected = rows.len().saturating_sub(1);
                     }
@@ -376,7 +393,10 @@ impl App {
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
-        if let Ok(counts) = self.app.counts(self.source.as_deref()) {
+        if let Ok(counts) = self
+            .app
+            .counts(self.source.as_deref(), &self.enabled_instance_filter())
+        {
             self.counts = counts;
         }
         if let Ok(health) = self.app.source_health() {
@@ -435,6 +455,21 @@ impl App {
             },
             |_| Message::SettingsApplied,
         )
+    }
+
+    /// Flip a source's enabled flag in config. Disabling the source
+    /// currently being viewed clears the selection first (like
+    /// removal): the store's explicit-instance bypass would otherwise
+    /// keep its history on screen in the unified view.
+    fn toggle_source_enabled(&mut self, instance: &str) {
+        let Some(source) = self.config.sources.get_mut(instance) else {
+            return;
+        };
+        source.enabled = !source.enabled;
+        if !source.enabled && self.source.as_deref() == Some(instance) {
+            self.source = None;
+            self.selected = 0;
+        }
     }
 
     /// The Add-source form, parsed. `Err` carries a user-facing reason.
@@ -580,7 +615,7 @@ impl App {
             },
             Command {
                 label: "Add a source…".into(),
-                action: CommandAction::ToggleSettings,
+                action: CommandAction::OpenSettingsAddSource,
             },
             Command {
                 label: "Search everything".into(),
@@ -843,10 +878,16 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
         Message::ToggleSettings => {
             state.settings_open = !state.settings_open;
         }
+        Message::OpenSettingsAddSource => {
+            // Ensure-open (never toggle-close): land on the add-source
+            // form whatever state Settings was in.
+            state.settings_open = true;
+            return iced::widget::operation::focus(iced::widget::Id::new(
+                SETTINGS_INSTANCE_INPUT_ID,
+            ));
+        }
         Message::SettingsToggleSource(instance) => {
-            if let Some(source) = state.config.sources.get_mut(&instance) {
-                source.enabled = !source.enabled;
-            }
+            state.toggle_source_enabled(&instance);
             return state.apply_config_changes();
         }
         Message::SettingsRemoveSource(instance) => {
@@ -1063,6 +1104,7 @@ impl CommandAction {
             Self::ToggleTheme => Message::ToggleTheme,
             Self::ToggleMotion => Message::ToggleReducedMotion,
             Self::ToggleSettings => Message::ToggleSettings,
+            Self::OpenSettingsAddSource => Message::OpenSettingsAddSource,
             Self::ToggleSearch => Message::ToggleSearch,
             Self::ToggleSidebar => Message::ToggleSidebar,
             Self::ToggleDetail => Message::ToggleDetail,
@@ -1100,6 +1142,15 @@ impl App {
             let next = (self.palette_selected as i32 + delta).rem_euclid(len as i32) as usize;
             self.palette_selected = next;
         }
+    }
+
+    /// The `[start, end)` slice of `len` rows (at most `window` tall)
+    /// that keeps `selected` visible. The window follows the selection
+    /// instead of pinning to the head of the list, so arrowing past
+    /// row 9 (or wrapping off the end) never moves the highlight
+    /// off-screen. Pure, so the overlay and tests share it.
+    fn palette_window(&self, len: usize, window: usize) -> (usize, usize) {
+        palette_window(self.palette_selected, len, window)
     }
 }
 
@@ -1287,6 +1338,7 @@ fn settings_pane<'a>(state: &'a App, t: Tokens) -> Element<'a, Message> {
             "Instance name (e.g. github-work)",
             &state.settings_form.instance
         )
+        .id(iced::widget::Id::new(SETTINGS_INSTANCE_INPUT_ID))
         .on_input(Message::SettingsInstanceInput)
         .size(13)
         .padding([8, 10]),
@@ -1470,6 +1522,25 @@ fn auth_modal<'a>(state: &'a App, t: Tokens) -> Element<'a, Message> {
     .into()
 }
 
+/// Rows shown in the palette at once.
+const PALETTE_WINDOW: usize = 9;
+
+/// `[start, end)` window of `window` rows over `len` commands that
+/// contains `selected`: pinned to the head while the selection is in
+/// the first window, then trailing it, and flush with the tail at the
+/// end (wrap-around included — selection 0 after wrapping from the
+/// last row returns to the head window).
+fn palette_window(selected: usize, len: usize, window: usize) -> (usize, usize) {
+    if len == 0 || window == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(len - 1);
+    let start = selected
+        .saturating_sub(window - 1)
+        .min(len.saturating_sub(window));
+    (start, (start + window).min(len))
+}
+
 fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
     let input = text_input("Type a command…", &state.palette_input)
         .id(iced::widget::Id::new(PALETTE_INPUT_ID))
@@ -1479,11 +1550,12 @@ fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
         .padding([10, 12]);
 
     let commands = state.palette_filtered();
-    let items: Vec<Element<'static, Message>> = commands
+    let (start, end) = state.palette_window(commands.len(), PALETTE_WINDOW);
+    let items: Vec<Element<'static, Message>> = commands[start..end]
         .iter()
         .enumerate()
-        .take(9)
-        .map(|(i, command)| {
+        .map(|(offset, command)| {
+            let i = start + offset;
             let selected = i == state.palette_selected;
             container(text(command.label.clone()).size(13).color(if selected {
                 t.ink
@@ -2408,8 +2480,13 @@ mod tests {
     use crate::{AppService, Store, Supervisor};
     use std::sync::Arc;
 
-    // palette_commands only reads plain fields; build a bare App
-    // without touching the host (no store/supervisor) for the test.
+    // palette_commands only reads plain fields, but App owns a real
+    // AppService + Supervisor, so build it over a hermetic temp-dir
+    // database — never `Store::open(None)`, which would hit (and
+    // migrate) the developer's live user DB. The TempDir handle is
+    // leaked on purpose: the store's SQLite file must outlive the App
+    // for as long as the test runs, and these short-lived tests exit
+    // right after, so the OS reclaims the temp dir.
     fn bare_app() -> App {
         use one_place_core::config::{Config, SourceConfig};
         use std::collections::BTreeMap;
@@ -2430,7 +2507,10 @@ mod tests {
                 options: Default::default(),
             },
         );
-        let store = std::sync::Arc::new(Store::open(None).unwrap());
+        let dir = Box::leak(Box::new(tempfile::TempDir::new().expect("temp dir")));
+        let store = std::sync::Arc::new(
+            Store::open(Some(&dir.path().join("t.sqlite3"))).expect("open temp store"),
+        );
         let (service, ingestor) = AppService::with_ingestor(Arc::clone(&store));
         let service = Arc::new(service);
         App {
@@ -2523,6 +2603,171 @@ mod tests {
                 && matches!(c.action, super::CommandAction::ToggleSourceEnabled(ref i) if i == "demo")),
             "disabled source needs an Enable command"
         );
+    }
+
+    #[test]
+    fn add_source_command_opens_settings_instead_of_toggling() {
+        let app = bare_app();
+        let add = app
+            .palette_commands()
+            .into_iter()
+            .find(|c| c.label == "Add a source…")
+            .expect("add-source command exists");
+        assert!(
+            matches!(add.action, super::CommandAction::OpenSettingsAddSource),
+            "must ensure-open, not toggle: {:?}",
+            add.action
+        );
+        assert!(matches!(
+            add.action.clone().into_message(),
+            super::Message::OpenSettingsAddSource
+        ));
+
+        // From either starting state it ends with Settings open.
+        let mut from_closed = bare_app();
+        let _ = super::update(&mut from_closed, super::Message::OpenSettingsAddSource);
+        assert!(from_closed.settings_open);
+        let mut from_open = bare_app();
+        from_open.settings_open = true;
+        let _ = super::update(&mut from_open, super::Message::OpenSettingsAddSource);
+        assert!(from_open.settings_open, "must not toggle-close");
+    }
+
+    #[test]
+    fn disabling_active_source_clears_selection() {
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.selected = 3;
+        app.toggle_source_enabled("slack-acme");
+        assert!(
+            !app.config.sources["slack-acme"].enabled,
+            "flag flipped off"
+        );
+        assert_eq!(app.source, None, "active source cleared on disable");
+        assert_eq!(app.selected, 0);
+
+        // Disabling a different source leaves the selection alone, and
+        // re-enabling the active source keeps it selected.
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.toggle_source_enabled("demo"); // demo starts disabled -> enable
+        assert!(app.config.sources["demo"].enabled);
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+    }
+
+    #[test]
+    fn enabled_filter_is_explicit_and_empty_means_nothing() {
+        let app = bare_app();
+        // slack-acme on, demo off in the bare fixture.
+        assert_eq!(
+            app.enabled_instance_filter(),
+            Some(vec!["slack-acme".to_owned()])
+        );
+        let all_off = {
+            let mut app = bare_app();
+            app.config
+                .sources
+                .values_mut()
+                .for_each(|s| s.enabled = false);
+            app
+        };
+        assert_eq!(
+            all_off.enabled_instance_filter(),
+            Some(vec![]),
+            "all disabled must pass an explicit empty allowlist"
+        );
+        // The query the reload path actually runs carries it.
+        assert_eq!(all_off.page_query().enabled_instances, Some(vec![]));
+    }
+
+    #[test]
+    fn unified_reload_hides_disabled_and_all_disabled_shows_nothing() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        let mut app = bare_app();
+        let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+        let item = |instance: &str, native: &str, title: &str| {
+            let mut item = Item::new(ItemKey::new(instance, native), EventKind::Message);
+            item.title = title.to_owned();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            item
+        };
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "slack-acme",
+                    Some(new_snapshot_id()),
+                    vec![item("slack-acme", "1", "on item")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "demo",
+                    Some(new_snapshot_id()),
+                    vec![item("demo", "2", "off item")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        // Unified view: only the enabled source's row and counts show.
+        app.reload();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].instance, "slack-acme");
+        assert_eq!(app.counts.total, 1);
+        assert_eq!(app.counts.per_instance.get("demo"), None);
+
+        // Search goes through the same SQL filter (picks up "off item"
+        // only via the disabled instance, so it must come back empty).
+        app.searching = true;
+        app.search_input = "item".into();
+        app.reload();
+        assert_eq!(app.rows.len(), 1, "search hides disabled hits too");
+        app.searching = false;
+        app.search_input.clear();
+
+        // Disable everything: the unified inbox is empty, not flooded.
+        app.config
+            .sources
+            .values_mut()
+            .for_each(|s| s.enabled = false);
+        app.reload();
+        assert!(app.rows.is_empty(), "all-disabled shows nothing");
+        assert_eq!(app.counts.total, 0);
+    }
+
+    #[test]
+    fn palette_window_follows_selection() {
+        use super::palette_window;
+        // Head pinned while selection is inside the first window.
+        assert_eq!(palette_window(0, 20, 9), (0, 9));
+        assert_eq!(palette_window(8, 20, 9), (0, 9));
+        // Trails the selection past the head window...
+        assert_eq!(palette_window(9, 20, 9), (1, 10));
+        assert_eq!(palette_window(15, 20, 9), (7, 16));
+        // ...flush with the tail at the end...
+        assert_eq!(palette_window(19, 20, 9), (11, 20));
+        // ...and wrap-around back to 0 returns to the head window.
+        assert_eq!(palette_window(0, 20, 9), (0, 9));
+        // Short lists render whole; empty lists render nothing.
+        assert_eq!(palette_window(2, 3, 9), (0, 3));
+        assert_eq!(palette_window(0, 0, 9), (0, 0));
+
+        // And through the App method the overlay actually uses.
+        let mut app = bare_app();
+        app.palette_selected = 12;
+        let (start, end) = app.palette_window(20, 9);
+        assert!(start <= 12 && 12 < end, "selection {start}..{end} holds 12");
     }
 
     #[test]

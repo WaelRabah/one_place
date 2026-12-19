@@ -86,16 +86,25 @@ impl AppService {
         self.inner.store.page(query)
     }
 
-    pub fn counts(&self, instance: Option<&str>) -> Result<Counts> {
-        self.inner.store.counts(instance)
+    /// `enabled`: the unified-view allowlist (`None` = all, `Some([])`
+    /// = zeros); ignored when `instance` names a single source.
+    pub fn counts(&self, instance: Option<&str>, enabled: &Option<Vec<String>>) -> Result<Counts> {
+        self.inner.store.counts(instance, enabled)
     }
 
     pub fn thread_for(&self, instance: &str, native_id: &str) -> Result<Vec<ItemRow>> {
         self.inner.store.thread_for(instance, native_id)
     }
 
-    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<ItemRow>> {
-        self.inner.store.search(query, limit)
+    /// `enabled`: SQL-side instance allowlist (`None` = all,
+    /// `Some([])` = no hits), applied before the limit.
+    pub fn search(
+        &self,
+        query: &str,
+        enabled: &Option<Vec<String>>,
+        limit: u32,
+    ) -> Result<Vec<ItemRow>> {
+        self.inner.store.search(query, enabled, limit)
     }
 
     pub fn item(&self, key: &ItemKey) -> Result<Option<ItemRow>> {
@@ -242,12 +251,12 @@ mod tests {
         service.mark_read(&ItemKey::new("gh", "1")).unwrap();
         assert!(matches!(events.try_recv(), Ok(HostEvent::InboxChanged)));
 
-        let counts = service.counts(None).unwrap();
+        let counts = service.counts(None, &None).unwrap();
         assert_eq!(counts.unread, 1);
         assert_eq!(counts.total, 2);
 
         service.mark_all_read(None).unwrap();
-        assert_eq!(service.counts(None).unwrap().unread, 0);
+        assert_eq!(service.counts(None, &None).unwrap().unread, 0);
     }
 
     #[test]
@@ -263,7 +272,7 @@ mod tests {
             .triage_thread("slack", "1000", TriageAction::Read)
             .unwrap();
         assert_eq!(touched, 2);
-        assert_eq!(service.counts(Some("slack")).unwrap().unread, 0);
+        assert_eq!(service.counts(Some("slack"), &None).unwrap().unread, 0);
 
         let dismissed = service
             .triage_thread("slack", "1000", TriageAction::Dismiss)

@@ -614,10 +614,14 @@ impl Store {
 #[derive(Debug, Clone, Default)]
 pub struct PageQuery {
     pub instance: Option<String>,
-    /// When non-empty and no single `instance` is selected, only items
-    /// from these instances are returned (disabled sources vanish from
-    /// the unified view without deleting their history). Empty = all.
-    pub enabled_instances: Vec<String>,
+    /// Instance allowlist for the unified view (disabled sources vanish
+    /// without deleting their history). `None` = no allowlist (all
+    /// instances, the back-compat default for non-UI callers);
+    /// `Some(list)` = only these instances; `Some(vec![])` = nothing:
+    /// with no instance selected the page is empty. An explicit
+    /// `instance` selection bypasses the allowlist either way, so a
+    /// disabled source's history stays reachable by name.
+    pub enabled_instances: Option<Vec<String>>,
     pub kind: Option<EventKind>,
     /// Only items with `version > read_below_version`.
     pub unread_only: bool,
@@ -638,6 +642,33 @@ pub struct Counts {
     pub per_instance: BTreeMap<String, u64>,
     /// Unread per kind, for the kind filter chips.
     pub per_kind: BTreeMap<String, u64>,
+}
+
+/// Append the instance allowlist clause shared by `page`, `counts` and
+/// `search`. `column` is a fixed internal alias (`i.instance`). `None`
+/// appends nothing (all instances); `Some(vec![])` appends an
+/// always-false clause so an empty allowlist matches nothing instead
+/// of silently widening; `Some(list)` appends an `IN` whose values are
+/// bound parameters behind generated placeholders.
+fn push_instance_filter(
+    sql: &mut String,
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    column: &str,
+    enabled: &Option<Vec<String>>,
+) {
+    match enabled {
+        None => {}
+        Some(instances) if instances.is_empty() => {
+            sql.push_str(&format!(" AND {column} IN (SELECT NULL WHERE 0)"));
+        }
+        Some(instances) => {
+            let placeholders = instances.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            sql.push_str(&format!(" AND {column} IN ({placeholders})"));
+            for instance in instances {
+                params.push(Box::new(instance.clone()));
+            }
+        }
+    }
 }
 
 fn query_rows(
@@ -674,17 +705,15 @@ impl Store {
             if let Some(instance) = &query.instance {
                 sql.push_str(" AND i.instance = ?");
                 params.push(Box::new(instance.clone()));
-            } else if !query.enabled_instances.is_empty() {
-                let placeholders = query
-                    .enabled_instances
-                    .iter()
-                    .map(|_| "?")
-                    .collect::<Vec<_>>()
-                    .join(",");
-                sql.push_str(&format!(" AND i.instance IN ({placeholders})"));
-                for instance in &query.enabled_instances {
-                    params.push(Box::new(instance.clone()));
-                }
+            } else {
+                // Unified view: the allowlist decides. `None` = all,
+                // `Some([])` = nothing (every source disabled).
+                push_instance_filter(
+                    &mut sql,
+                    &mut params,
+                    "i.instance",
+                    &query.enabled_instances,
+                );
             }
             if query.unread_only {
                 sql.push_str(" AND i.version > COALESCE(t.read_below_version, 0)");
@@ -706,27 +735,38 @@ impl Store {
         })
     }
 
-    pub fn counts(&self, instance: Option<&str>) -> Result<Counts> {
+    /// Counts for the status bar and rail badges. `instance` scopes to
+    /// one source (its history counts even if disabled — explicit
+    /// selection wins); otherwise `enabled` is the same allowlist
+    /// contract as [`Store::page`]: `None` = all, `Some([])` = zeros,
+    /// `Some(list)` = those instances only.
+    pub fn counts(&self, instance: Option<&str>, enabled: &Option<Vec<String>>) -> Result<Counts> {
         self.with_read(|conn| {
-            let sql = "SELECT i.instance, i.kind,
+            let mut sql = "SELECT i.instance, i.kind,
                         COUNT(*) AS total,
                         SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
                         COALESCE(SUM(i.attention), 0) AS attention
                  FROM items i
                  LEFT JOIN triage t
                         ON t.instance = i.instance AND t.native_id = i.native_id
-                 WHERE t.dismissed_at IS NULL AND i.instance = COALESCE(?, i.instance)
-                 GROUP BY i.instance, i.kind";
-            let mut stmt = conn.prepare(sql)?;
+                 WHERE t.dismissed_at IS NULL"
+                .to_owned();
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            sql.push_str(" AND i.instance = COALESCE(?, i.instance)");
+            match instance {
+                Some(instance) => params.push(Box::new(instance.to_owned())),
+                None => params.push(Box::new(Option::<String>::None)),
+            }
+            if instance.is_none() {
+                push_instance_filter(&mut sql, &mut params, "i.instance", enabled);
+            }
+            sql.push_str(" GROUP BY i.instance, i.kind");
+            let mut stmt = conn.prepare(&sql)?;
             let mut counts = Counts::default();
-            let rows: Vec<(String, String, i64, i64, i64)> = match instance {
-                Some(instance) => stmt
-                    .query_map(rusqlite::params![instance], count_row)?
-                    .collect::<rusqlite::Result<_>>()?,
-                None => stmt
-                    .query_map(rusqlite::params![Option::<String>::None], count_row)?
-                    .collect::<rusqlite::Result<_>>()?,
-            };
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+            let rows: Vec<(String, String, i64, i64, i64)> = stmt
+                .query_map(&refs[..], count_row)?
+                .collect::<rusqlite::Result<_>>()?;
             for (inst, kind, total, unread, attention) in rows {
                 counts.total += total as u64;
                 counts.unread += unread as u64;
@@ -769,24 +809,35 @@ impl Store {
     }
 
     /// Full-text search across title and body (FTS5, external content).
-    /// The query is sanitized to literal terms.
-    pub fn search(&self, fts_query: &str, limit: u32) -> Result<Vec<ItemRow>> {
+    /// The query is sanitized to literal terms. `enabled` is the same
+    /// allowlist contract as [`Store::page`], applied in SQL before the
+    /// limit so disabled history can never crowd out enabled hits.
+    pub fn search(
+        &self,
+        fts_query: &str,
+        enabled: &Option<Vec<String>>,
+        limit: u32,
+    ) -> Result<Vec<ItemRow>> {
         let fts_query = sanitize_fts_query(fts_query);
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
         self.with_read(|conn| {
-            let sql = format!(
+            let mut sql = format!(
                 "SELECT {ITEM_SELECT}, {TRIAGE_SELECT}
                  FROM items_fts f
                  JOIN items i ON i.rowid = f.rowid
                  LEFT JOIN triage t
                         ON t.instance = i.instance AND t.native_id = i.native_id
-                 WHERE items_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2"
+                 WHERE items_fts MATCH ?"
             );
-            query_rows(conn, &sql, &[&fts_query, &limit.clamp(1, 200)])
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            params.push(Box::new(fts_query));
+            push_instance_filter(&mut sql, &mut params, "i.instance", enabled);
+            sql.push_str(" ORDER BY rank LIMIT ?");
+            params.push(Box::new(limit.clamp(1, 200)));
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+            query_rows(conn, &sql, &refs)
         })
     }
 
@@ -1008,22 +1059,25 @@ mod tests {
         write(&store, &lunch, 1);
 
         // Partial words match (prefix search), across title and body.
-        let hits = store.search("depl", 50).expect("search");
+        let hits = store.search("depl", &None, 50).expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].native_id, "1");
 
-        let hits = store.search("kitc", 50).expect("search");
+        let hits = store.search("kitc", &None, 50).expect("search");
         assert_eq!(hits.len(), 1, "body text is indexed");
         assert_eq!(hits[0].native_id, "2");
 
         // Multiple terms are ANDed.
-        let hits = store.search("deploy broken", 50).expect("search");
+        let hits = store.search("deploy broken", &None, 50).expect("search");
         assert_eq!(hits.len(), 1);
-        assert!(store.search("deploy sandwiches", 50).unwrap().is_empty());
+        assert!(store
+            .search("deploy sandwiches", &None, 50)
+            .unwrap()
+            .is_empty());
 
         // Junk input never produces a broken MATCH query.
-        assert!(store.search("", 50).unwrap().is_empty());
-        assert!(store.search("\" (( or", 50).unwrap().is_empty());
+        assert!(store.search("", &None, 50).unwrap().is_empty());
+        assert!(store.search("\" (( or", &None, 50).unwrap().is_empty());
     }
 
     #[test]
@@ -1138,13 +1192,13 @@ mod tests {
         write(&store, &i, 1);
 
         // Search by body term.
-        let hits = store.search("pipeline", 10).unwrap();
+        let hits = store.search("pipeline", &None, 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].native_id, "n1");
 
         // An unread-only triage write must NOT inflate or disturb the index.
         store.mark_read(&ItemKey::new("gh", "n1")).unwrap();
-        let hits2 = store.search("pipeline", 10).unwrap();
+        let hits2 = store.search("pipeline", &None, 10).unwrap();
         assert_eq!(hits2.len(), 1);
         assert!(!hits2[0].unread());
 
@@ -1154,10 +1208,10 @@ mod tests {
         let mut i2 = i.clone();
         i2.body = Body::plain("the canary rollout failed");
         write(&store, &i2, 2);
-        assert_eq!(store.search("canary", 10).unwrap().len(), 1);
+        assert_eq!(store.search("canary", &None, 10).unwrap().len(), 1);
         assert_eq!(
             store
-                .search("MATCH never-appears anywhere", 10)
+                .search("MATCH never-appears anywhere", &None, 10)
                 .unwrap()
                 .len(),
             0,
@@ -1168,8 +1222,8 @@ mod tests {
         store
             .with_tx(|tx| apply_removals(tx, &[ItemKey::new("gh", "n1")]))
             .unwrap();
-        assert_eq!(store.search("canary", 10).unwrap().len(), 0);
-        assert!(store.search("pipeline", 10).unwrap().is_empty());
+        assert_eq!(store.search("canary", &None, 10).unwrap().len(), 0);
+        assert!(store.search("pipeline", &None, 10).unwrap().is_empty());
     }
 
     #[test]
@@ -1234,7 +1288,7 @@ mod tests {
         // Unified view with only the enabled instance: history hidden.
         let page = store
             .page(&PageQuery {
-                enabled_instances: vec!["slack-acme".to_owned()],
+                enabled_instances: Some(vec!["slack-acme".to_owned()]),
                 limit: 10,
                 ..Default::default()
             })
@@ -1242,18 +1296,59 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].instance, "slack-acme");
 
+        // No allowlist (None) is the unfiltered back-compat default.
+        let page = store
+            .page(&PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.len(), 2);
+
+        // Every source disabled: Some([]) must show NOTHING, not
+        // everything — the empty allowlist is an explicit empty set.
+        let page = store
+            .page(&PageQuery {
+                enabled_instances: Some(vec![]),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(page.is_empty(), "all-disabled unified view is empty");
+
         // Explicitly selecting the disabled instance still finds its
         // history (filter only applies to the unified view).
         let page = store
             .page(&PageQuery {
                 instance: Some("demo".to_owned()),
-                enabled_instances: vec!["slack-acme".to_owned()],
+                enabled_instances: Some(vec!["slack-acme".to_owned()]),
                 limit: 10,
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].instance, "demo");
+
+        // Combined filters bind in order: kind + allowlist + unread.
+        let kind_page = store
+            .page(&PageQuery {
+                enabled_instances: Some(vec!["slack-acme".to_owned(), "demo".to_owned()]),
+                kind: Some(EventKind::Mail),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(kind_page.is_empty(), "both items are reviews, not mail");
+        let unread_page = store
+            .page(&PageQuery {
+                enabled_instances: Some(vec!["demo".to_owned()]),
+                unread_only: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unread_page.len(), 1);
+        assert_eq!(unread_page[0].instance, "demo");
     }
 
     #[test]
@@ -1365,7 +1460,7 @@ mod tests {
         other.kind = EventKind::Mail;
         other.attention = true;
         write(&store, &other, 1);
-        let counts = store.counts(None).unwrap();
+        let counts = store.counts(None, &None).unwrap();
         assert_eq!(counts.total, 2);
         assert_eq!(counts.unread, 2);
         assert_eq!(counts.attention, 1);
@@ -1373,5 +1468,70 @@ mod tests {
         assert_eq!(counts.per_instance.get("gl"), Some(&1));
         assert_eq!(counts.per_kind.get("review"), Some(&1));
         assert_eq!(counts.per_kind.get("mail"), Some(&1));
+    }
+
+    #[test]
+    fn counts_exclude_disabled_instances_in_unified_view() {
+        let (_dir, store) = store();
+        let mut on = item("slack-acme", "1", "on");
+        on.attention = true;
+        write(&store, &on, 1);
+        let mut off = item("demo", "2", "off");
+        off.kind = EventKind::Mail;
+        off.attention = true;
+        write(&store, &off, 1);
+
+        // Unified, one enabled source: only its counters move.
+        let enabled = Some(vec!["slack-acme".to_owned()]);
+        let counts = store.counts(None, &enabled).unwrap();
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.unread, 1);
+        assert_eq!(counts.attention, 1);
+        assert_eq!(counts.per_instance.get("slack-acme"), Some(&1));
+        assert!(!counts.per_instance.contains_key("demo"));
+        assert!(!counts.per_kind.contains_key("mail"));
+
+        // All disabled: zeros everywhere, not the full history.
+        let counts = store.counts(None, &Some(vec![])).unwrap();
+        assert_eq!(counts.total, 0);
+        assert_eq!(counts.unread, 0);
+        assert!(counts.per_instance.is_empty());
+        assert!(counts.per_kind.is_empty());
+
+        // Explicit instance selection bypasses the allowlist.
+        let counts = store
+            .counts(Some("demo"), &Some(vec!["slack-acme".to_owned()]))
+            .unwrap();
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.per_instance.get("demo"), Some(&1));
+    }
+
+    #[test]
+    fn search_filters_enabled_instances_before_limit() {
+        let (_dir, store) = store();
+        // One enabled hit buried under a wave of disabled-history hits:
+        // with SQL-side filtering the enabled row survives the limit.
+        let mut on = item("slack-acme", "on-1", "pipeline green");
+        on.occurred_at = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        write(&store, &on, 1);
+        for i in 0..30 {
+            let mut off = item("demo", &format!("off-{i}"), "pipeline red");
+            off.occurred_at = on.occurred_at + chrono::Duration::hours(i as i64 + 1);
+            write(&store, &off, 1);
+        }
+
+        let hits = store
+            .search("pipeline", &Some(vec!["slack-acme".to_owned()]), 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "enabled hit must not be crowded out");
+        assert_eq!(hits[0].instance, "slack-acme");
+
+        let all = store.search("pipeline", &None, 5).unwrap();
+        assert_eq!(all.len(), 5, "unfiltered search still caps at limit");
+
+        let none = store.search("pipeline", &Some(vec![]), 5).unwrap();
+        assert!(none.is_empty(), "all-disabled search is empty");
     }
 }
