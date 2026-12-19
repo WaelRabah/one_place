@@ -182,6 +182,13 @@ impl App {
             "slack",
             Arc::new(|| Arc::new(one_place_slack::SlackPlugin::new())),
         );
+        supervisor.register(
+            "graph-mail",
+            Arc::new(|| {
+                Arc::new(one_place_graph_mail::GraphMailPlugin)
+                    as Arc<dyn one_place_sdk::SourcePlugin>
+            }),
+        );
         let supervisor = Arc::new(supervisor);
 
         let config = load_or_seed_config();

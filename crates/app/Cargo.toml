@@ -10,6 +10,7 @@ one-place-core = { path = "../core" }
 one-place-github = { path = "../github" }
 one-place-gitlab = { path = "../gitlab" }
 one-place-mock = { path = "../mock" }
+one-place-graph-mail = { path = "../graph-mail" }
 one-place-slack = { path = "../slack" }
 one-place-sdk = { path = "../sdk" }
 
