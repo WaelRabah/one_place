@@ -471,18 +471,33 @@ fn advance_watermark(cursor: &mut Cursor, channel_id: &str, ts: f64) {
 /// Channel metadata for a socket event: from the poll's channel cache
 /// when known (names, DM counterpart), else synthesized minimally from
 /// the event itself — the cache refreshes on every poll, so unknown
-/// channels only render with a bare id until then.
+/// channels only render with a bare id until then. A 1:1 DM synthesized
+/// here still names its peer: the counterpart is derivable from the
+/// message (the other party of the conversation), so the label never
+/// degrades to a bare "dm" for an unknown DM id.
 fn synthesize_channel(state: &mut SlackState, channel_id: &str, raw: &RawMessage) -> RawChannel {
     if let Some(known) = state.channels.get(channel_id) {
         return known.clone();
     }
     let channel_type = raw.channel_type.clone().unwrap_or_else(|| "channel".into());
+    let is_im = channel_type == "im";
+    // 1:1 DM peer: our own message makes the *other* party unknown (we
+    // cannot know the recipient from the event), but someone else's
+    // message identifies the peer directly.
+    let user = if is_im {
+        match raw.user.as_deref() {
+            Some(uid) if uid != state.own_user_id => Some(uid.to_owned()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     RawChannel {
         id: channel_id.to_owned(),
         name: None,
         is_archived: false,
-        is_im: channel_type == "im",
-        user: None,
+        is_im,
+        user,
         channel_type: Some(channel_type),
         members: Vec::new(),
         num_members: None,

@@ -494,10 +494,11 @@ fn subtype_title(
 ) -> Option<String> {
     let where_ = conversation_label(channel, message, identities);
     match message.subtype.as_deref() {
-        Some("channel_join") => Some(format!("{where_}: joined")),
-        Some("channel_leave") => Some(format!("{where_}: left")),
-        Some("channel_name") => Some(format!("{where_}: renamed")),
-        Some("channel_topic") => {
+        // `group_*` are the private-channel twins of `channel_*`.
+        Some("channel_join" | "group_join") => Some(format!("{where_}: joined")),
+        Some("channel_leave" | "group_leave") => Some(format!("{where_}: left")),
+        Some("channel_name" | "group_name") => Some(format!("{where_}: renamed")),
+        Some("channel_topic" | "group_topic") => {
             if first_line.is_empty() {
                 let topic = render_mrkdwn(&message.text, identities);
                 let topic = topic.trim();
@@ -513,9 +514,9 @@ fn subtype_title(
                 None
             }
         }
-        Some("channel_purpose") => Some(format!("{where_}: purpose changed")),
-        Some("channel_archive") => Some(format!("{where_}: archived")),
-        Some("channel_unarchive") => Some(format!("{where_}: unarchived")),
+        Some("channel_purpose" | "group_purpose") => Some(format!("{where_}: purpose changed")),
+        Some("channel_archive" | "group_archive") => Some(format!("{where_}: archived")),
+        Some("channel_unarchive" | "group_unarchive") => Some(format!("{where_}: unarchived")),
         Some("file_share") => {
             // The body's first line already lists files; use it via the
             // caller's fallback unless the share carries no files at all.
@@ -595,11 +596,25 @@ fn render_token(inner: &str, identities: &std::collections::HashMap<String, Stri
                 _ => rest.to_owned(),
             };
         }
-        // !date^ts^fmt|fallback -> fallback
-        if body.starts_with("date^") {
-            return match body.rsplit_once('|') {
+        // !date^ts^fmt|fallback -> fallback; without a fallback, the
+        // date itself (YYYY-MM-DD) instead of the raw token.
+        if let Some(rest) = body.strip_prefix("date^") {
+            return match rest.rsplit_once('|') {
                 Some((_, fallback)) => fallback.to_owned(),
-                None => body.to_owned(),
+                None => {
+                    // Date tokens carry integer seconds (no micros part),
+                    // so `ts_to_datetime` (which splits on `.`) would miss.
+                    let ts = rest.split('^').next().unwrap_or_default();
+                    let dt = ts_to_datetime(ts).or_else(|| {
+                        ts.parse::<i64>()
+                            .ok()
+                            .and_then(|secs| Utc.timestamp_opt(secs, 0).single())
+                    });
+                    match dt {
+                        Some(dt) => dt.format("%Y-%m-%d").to_string(),
+                        None => body.to_owned(),
+                    }
+                }
             };
         }
         return format!("<!{body}>");
@@ -611,7 +626,16 @@ fn render_token(inner: &str, identities: &std::collections::HashMap<String, Stri
             _ => inner.to_owned(),
         };
     }
-    // mailto:addr|label and anything else: keep verbatim.
+    // Email: mailto:addr|label -> [label](mailto:addr); bare -> addr.
+    if let Some(addr) = inner.strip_prefix("mailto:") {
+        return match addr.split_once('|') {
+            Some((addr, label)) if !label.is_empty() => {
+                format!("[{label}](mailto:{addr})")
+            }
+            _ => addr.to_owned(),
+        };
+    }
+    // Anything else: keep verbatim.
     format!("<{inner}>")
 }
 
@@ -961,6 +985,24 @@ mod tests {
     }
 
     #[test]
+    fn mrkdwn_mailto_and_date_without_fallback() {
+        let ids = identities();
+        assert_eq!(
+            render_mrkdwn("<mailto:wael@example.com|Wael>", &ids),
+            "[Wael](mailto:wael@example.com)"
+        );
+        assert_eq!(
+            render_mrkdwn("<mailto:wael@example.com>", &ids),
+            "wael@example.com"
+        );
+        // No fallback: the date itself, not the raw token.
+        assert_eq!(
+            render_mrkdwn("<!date^1712345678^Posted {date}>", &ids),
+            "2024-04-05"
+        );
+    }
+
+    #[test]
     fn mrkdwn_combined_and_passthrough() {
         let ids = identities();
         assert_eq!(
@@ -1022,20 +1064,37 @@ mod tests {
             true,
         );
         assert_eq!(item.context_label.as_deref(), Some("U999"));
-        // No counterpart at all (socket-synthesized DM): "dm".
+        // No counterpart at all (own message in an unknown DM): "dm".
         let mut ch2 = channel("D9", None, false);
         ch2.channel_type = Some("im".into());
         ch2.user = None;
         let item = map_message(
             "slack-acme",
             &ch2,
-            &message("1712345800.0", "hi", Some("U77")),
+            &message("1712345800.0", "hi", Some("U0")),
             &identities(),
             "U0",
             "https://acme.slack.com",
             true,
         );
         assert_eq!(item.context_label.as_deref(), Some("dm"));
+
+        // Socket cache-miss DM from the peer: `synthesize_channel` fills
+        // `user` from the author, so the label names the peer, not "dm".
+        let mut ch3 = channel("D9", None, false);
+        ch3.channel_type = Some("im".into());
+        ch3.user = Some("U77".into());
+        let item = map_message(
+            "slack-acme",
+            &ch3,
+            &message("1712345800.0", "hi", Some("U77")),
+            &identities(),
+            "U0",
+            "https://acme.slack.com",
+            true,
+        );
+        assert_eq!(item.context_label.as_deref(), Some("Priya"));
+        assert!(item.attention, "DM-like attention survives synthesis");
     }
 
     #[test]
@@ -1254,6 +1313,13 @@ mod tests {
             ("pinned_item", "pinned"),
             ("message_deleted", "deleted"),
             ("bot_message", "bot"),
+            // Private-channel twins of the channel_* subtypes.
+            ("group_join", "joined"),
+            ("group_leave", "left"),
+            ("group_name", "renamed"),
+            ("group_topic", "topic"),
+            ("group_purpose", "purpose"),
+            ("group_archive", "archived"),
         ] {
             let mut msg = message("1712345678.012345", "", Some("U1"));
             msg.subtype = Some(subtype.into());
