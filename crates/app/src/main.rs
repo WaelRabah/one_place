@@ -14,10 +14,8 @@ mod theme;
 
 use std::sync::Arc;
 
-use iced::animation::{Animation, Easing};
 use iced::futures::SinkExt;
 use iced::keyboard::key::{Key, Named};
-use iced::time::Instant;
 use iced::widget::{
     button, column, container, markdown, row, rule, scrollable, space, stack, text, text_input,
 };
@@ -31,9 +29,9 @@ use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
 
 use theme::Tokens;
 
-/// Rail width from `mock.html` (`grid-template-columns: 190px 1fr 320px`).
-const RAIL_WIDTH: f32 = 190.0;
-const DETAIL_WIDTH: f32 = 320.0;
+/// Rail drawer width. The rail is an overlay drawer now, not a layout
+/// column — the inbox and the reader always span the full window width.
+const DRAWER_WIDTH: f32 = 190.0;
 const PAGE_SIZE: u32 = 100;
 
 const PALETTE_INPUT_ID: &str = "palette-input";
@@ -91,7 +89,6 @@ enum Message {
         key: Key,
         command: bool,
     },
-    Tick,
     Host(HostEvent),
     SelectSource(Option<String>),
     ToggleKindFilter(EventKind),
@@ -196,8 +193,6 @@ struct App {
     unread_only: bool,
     selected: usize,
     detail_open: bool,
-    /// Bool animation projected to a 0.0–1.0 slide factor.
-    detail_slide: Animation<bool>,
     /// Parsed markdown of the detail root, rebuilt with `reload_detail`.
     detail_md: Vec<markdown::Item>,
 
@@ -284,9 +279,6 @@ impl App {
             unread_only: false,
             selected: 0,
             detail_open: false,
-            detail_slide: Animation::new(false)
-                .duration(std::time::Duration::from_millis(220))
-                .easing(Easing::EaseOutCubic),
             detail_md: Vec::new(),
             dark,
             reduced_motion,
@@ -516,16 +508,13 @@ impl App {
     }
 
     fn set_detail(&mut self, open: bool) {
+        // The reader is a full-window takeover: it flips instantly in
+        // both motion modes (no slide animation to gate on
+        // `reduced_motion` anymore).
         if open && self.rows.is_empty() {
             return;
         }
         self.detail_open = open;
-        let target = open;
-        if self.reduced_motion {
-            self.detail_slide = Animation::new(target);
-        } else {
-            self.detail_slide.go_mut(target, Instant::now());
-        }
         if open {
             if let Some(row) = self.selected_row() {
                 let key = one_place_sdk::item::ItemKey::new(&row.instance, &row.native_id);
@@ -709,7 +698,7 @@ fn current_theme(state: &App) -> Theme {
 }
 
 fn subscription(state: &App) -> Subscription<Message> {
-    let mut subs = vec![
+    let subs = vec![
         iced::event::listen_with(|event, _status, _window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 Some(Message::Key {
@@ -721,11 +710,6 @@ fn subscription(state: &App) -> Subscription<Message> {
         }),
         host_events(Arc::clone(&state.app)),
     ];
-
-    // The animation clock runs only while the detail pane is sliding.
-    if state.detail_slide.is_animating(Instant::now()) {
-        subs.push(iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::Tick));
-    }
 
     Subscription::batch(subs)
 }
@@ -787,16 +771,12 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::Tick => {}
         Message::ToggleTheme => {
             state.dark = !state.dark;
             state.persist_ui_prefs();
         }
         Message::ToggleReducedMotion => {
             state.reduced_motion = !state.reduced_motion;
-            if state.reduced_motion {
-                state.detail_slide = Animation::new(state.detail_open);
-            }
             state.persist_ui_prefs();
         }
         Message::SelectSource(source) => {
@@ -1161,15 +1141,19 @@ impl App {
 fn view(state: &App) -> Element<'_, Message> {
     let tokens = Tokens::for_theme(&current_theme(state));
 
-    // Settings is a route, not an overlay: the rail stays for
-    // orientation, the inbox pane swaps for the settings pane.
-    let middle = if state.settings_open {
-        settings_pane(state, tokens)
+    // Routes below the single top strip:
+    // - Settings replaces the inbox but keeps the rail drawer available
+    //   (Cmd+B) for source orientation.
+    // - The reader is a full-window takeover (rail + inbox gone).
+    // - Otherwise the inbox is full-width, with the rail drawer laid
+    //   over its left edge when the user opts in via Cmd+B.
+    let middle = if state.detail_open && !state.settings_open {
+        reader_view(state, tokens)
     } else {
         main_row(state, tokens)
     };
 
-    let body = column![header(state, tokens), middle, status_bar(state, tokens),]
+    let body = column![top_strip(state, tokens), middle]
         .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -1625,42 +1609,91 @@ fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-fn header(_state: &App, t: Tokens) -> Element<'_, Message> {
-    let logo = container(text("1").size(13).font(Font {
+/// The single always-on chrome strip. It merges the old header and
+/// status bar at the top — the calmest place for it, since the window
+/// title and the macOS traffic-light row already live up there, and a
+/// bottom strip would fight the reader's scroll end and steal the
+/// inbox's tail rows. Left: logo + title. Center/right: the unread
+/// summary and per-source health (or the error, in danger). Far right:
+/// a quiet ⌘K button so the palette is discoverable without holding
+/// any other chrome on screen. Everything else lives behind Cmd+K.
+fn top_strip(state: &App, t: Tokens) -> Element<'_, Message> {
+    let logo = container(text("1").size(12).font(Font {
         weight: iced::font::Weight::Bold,
         ..Font::DEFAULT
     }))
-    .width(Length::Fixed(26.0))
-    .height(Length::Fixed(26.0))
-    .center(Length::Fixed(26.0))
+    .width(Length::Fixed(22.0))
+    .height(Length::Fixed(22.0))
+    .center(Length::Fixed(22.0))
     .style(move |_theme: &Theme| container::Style {
         background: Some(iced::Background::Color(t.ink)),
         border: iced::Border {
-            radius: 8.0.into(),
+            radius: 6.0.into(),
             ..Default::default()
         },
         ..Default::default()
     });
 
-    // Minimal chrome: everything else lives behind Cmd+K (search,
-    // refresh, theme, motion) or its one-key shortcut.
-    let bar = row![
+    let title = text("One Place").size(13).font(Font {
+        weight: iced::font::Weight::Bold,
+        ..Font::DEFAULT
+    });
+
+    // Counts + health, or the error — the strip never drops the
+    // error string, it just replaces the summary when one is set.
+    let mentions = state.counts.per_kind.get("mention").copied().unwrap_or(0);
+    let reviews = state.counts.per_kind.get("review").copied().unwrap_or(0);
+    let summary = if let Some(error) = &state.error {
+        format!("⚠ {error}")
+    } else {
+        format!(
+            "{} unread · {} mentions · {} review requested",
+            state.counts.unread, mentions, reviews
+        )
+    };
+    let summary_color = if state.error.is_some() {
+        t.danger
+    } else {
+        t.dim
+    };
+
+    let mut bar = row![
         logo,
-        text("One Place").size(14).font(Font {
-            weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
-        }),
+        title,
         space::horizontal(),
+        text(summary).size(12).color(summary_color),
+    ]
+    .spacing(10);
+
+    // Per-source health stays inline unless an error is showing —
+    // the error wins the strip.
+    if state.error.is_none() {
+        for (instance, _plugin, health) in &state.health {
+            let (glyph, color, suffix) = match health {
+                SyncState::Healthy => ("●".to_owned(), t.ok, "connected"),
+                SyncState::Syncing => ("◑".to_owned(), t.warn, "syncing"),
+                SyncState::Backoff => ("◒".to_owned(), t.warn, "retrying"),
+                SyncState::NeedsAuth => ("○".to_owned(), t.accent, "needs login"),
+                SyncState::Disabled => ("○".to_owned(), t.faint, "off"),
+            };
+            bar = bar.push(
+                text(format!("{glyph} {instance} {suffix}"))
+                    .size(12)
+                    .color(color),
+            );
+        }
+    }
+
+    bar = bar.push(
         button(text("⌘K").size(12).color(t.faint))
             .on_press(Message::TogglePalette)
-            .padding([4, 8]),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .padding(Padding {
-        top: 8.0,
+            .padding([3, 8]),
+    );
+
+    let bar = bar.spacing(14).align_y(Alignment::Center).padding(Padding {
+        top: 6.0,
         right: 14.0,
-        bottom: 8.0,
+        bottom: 6.0,
         left: 14.0,
     });
 
@@ -1678,32 +1711,54 @@ fn header(_state: &App, t: Tokens) -> Element<'_, Message> {
         .into()
 }
 
+/// The inbox (or Settings) at full width, with the rail drawer
+/// stacked over the left edge when open. The drawer is a visual
+/// overlay — it never consumes layout width, so the inbox keeps the
+/// whole window; a click on the dimmed strip to its right (or Esc /
+/// Cmd+B) dismisses it.
 fn main_row(state: &App, t: Tokens) -> Element<'_, Message> {
-    let progress = state
-        .detail_slide
-        .interpolate(0.0f32, 1.0f32, Instant::now());
-    let detail_width = if state.reduced_motion {
-        if state.detail_open {
-            DETAIL_WIDTH
-        } else {
-            0.0
-        }
+    let base: Element<'_, Message> = if state.settings_open {
+        settings_pane(state, t)
     } else {
-        DETAIL_WIDTH * progress
+        inbox_pane(state, t)
     };
 
-    let mut panes: Vec<Element<'_, Message>> = Vec::new();
-    if state.sidebar_open {
-        panes.push(rail(state, t));
-    }
-    panes.push(inbox_pane(state, t));
-
-    if detail_width > 0.5 {
-        panes.push(detail_pane(state, t, detail_width));
+    if !state.sidebar_open {
+        return base;
     }
 
-    row(panes)
-        .spacing(0)
+    stack![base, rail_drawer(state, t)].into()
+}
+
+/// The rail as a left-edge drawer: a fixed-width card layered over
+/// the base pane, with a transparent click-catcher strip beside it so
+/// clicking outside the drawer closes it.
+fn rail_drawer(state: &App, t: Tokens) -> Element<'_, Message> {
+    let drawer = container(rail(state, t))
+        .width(Length::Fixed(DRAWER_WIDTH))
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(t.rail)),
+            border: iced::Border {
+                color: t.line,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let dismiss = button(space::horizontal())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_theme: &Theme, _status| button::Style {
+            background: None,
+            border: iced::Border::default(),
+            ..Default::default()
+        })
+        .on_press(Message::ToggleSidebar);
+
+    row![drawer, dismiss]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -1896,10 +1951,10 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
             bottom: 14.0,
             left: 10.0,
         })
-        .width(Length::Fixed(RAIL_WIDTH));
+        .width(Length::Fixed(DRAWER_WIDTH));
 
     container(content)
-        .width(Length::Fixed(RAIL_WIDTH))
+        .width(Length::Fixed(DRAWER_WIDTH))
         .height(Length::Fill)
         .style(move |_theme: &Theme| container::Style {
             background: Some(iced::Background::Color(t.rail)),
@@ -2168,16 +2223,67 @@ fn inbox_row(index: usize, item: &ItemRow, selected: bool, t: Tokens) -> Element
     with_rule.into()
 }
 
-fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
+/// The reader: a full-window takeover replacing the inbox row. The
+/// whole thread scrolls inside it (the f837887 fix, kept), with a
+/// slim back bar across the top — also reachable via Esc or Cmd+K's
+/// "Close reader". Opens and closes instantly in both motion modes.
+fn reader_view(state: &App, t: Tokens) -> Element<'_, Message> {
     let thread = state
         .detail
         .clone()
         .or_else(|| state.selected_row().map(|row| vec![row.clone()]))
         .unwrap_or_default();
 
+    let back_bar = row![
+        button(text("‹ Back").size(12).color(t.dim))
+            .on_press(Message::ToggleDetail)
+            .padding([4, 8])
+            .style(move |_theme: &Theme, _status| button::Style {
+                background: None,
+                border: iced::Border {
+                    color: t.line,
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                text_color: t.dim,
+                ..Default::default()
+            }),
+        text("Esc back · ⌘K commands").size(11.5).color(t.faint),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
     if thread.is_empty() {
-        return container(space::horizontal().width(Length::Fixed(width)))
-            .width(Length::Fixed(width))
+        let empty = column![
+            back_bar,
+            container(
+                text("Nothing to read — pick an item from the inbox.")
+                    .size(13)
+                    .color(t.faint),
+            )
+            .center_x(Length::Fill)
+            .padding(Padding {
+                top: 32.0,
+                ..Default::default()
+            }),
+        ]
+        .spacing(10)
+        .padding(Padding {
+            top: 12.0,
+            right: 16.0,
+            bottom: 16.0,
+            left: 16.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        return container(empty)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(t.panel)),
+                ..Default::default()
+            })
             .into();
     }
 
@@ -2329,6 +2435,10 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
     };
     rows.push(text(thread_note).size(12.5).color(t.faint).into());
 
+    // Back affordance pinned above the scroll region so it stays
+    // visible on long threads; the thread itself scrolls below it.
+    rows.insert(0, back_bar.into());
+
     let content = column(rows)
         .spacing(10)
         .padding(Padding {
@@ -2337,66 +2447,15 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
             bottom: 16.0,
             left: 16.0,
         })
-        .width(Length::Fixed(width));
+        .width(Length::Fill);
 
-    // The whole thread scrolls in the pane — a long Slack/Outlook
+    // The whole thread scrolls in the takeover — a long Slack/Outlook
     // thread must never be clipped at the window edge.
     container(scrollable(content).height(Length::Fill))
-        .width(Length::Fixed(width))
+        .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_theme: &Theme| container::Style {
-            background: Some(iced::Background::Color(t.rail)),
-            border: iced::Border {
-                color: t.line,
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn status_bar(state: &App, t: Tokens) -> Element<'_, Message> {
-    let mentions = state.counts.per_kind.get("mention").copied().unwrap_or(0);
-    let reviews = state.counts.per_kind.get("review").copied().unwrap_or(0);
-
-    let summary = if let Some(error) = &state.error {
-        format!("⚠ {error}")
-    } else {
-        format!(
-            "{} unread · {} mentions · {} review requested",
-            state.counts.unread, mentions, reviews
-        )
-    };
-
-    let mut bar = row![text(summary).size(12), space::horizontal()].spacing(18);
-
-    for (instance, _plugin, health) in &state.health {
-        let (glyph, color, suffix) = match health {
-            SyncState::Healthy => ("●".to_owned(), t.ok, "connected"),
-            SyncState::Syncing => ("◑".to_owned(), t.warn, "syncing"),
-            SyncState::Backoff => ("◒".to_owned(), t.warn, "retrying"),
-            SyncState::NeedsAuth => ("○".to_owned(), t.accent, "needs login"),
-            SyncState::Disabled => ("○".to_owned(), t.faint, "off"),
-        };
-        bar = bar.push(
-            text(format!("{glyph} {instance} {suffix}"))
-                .size(12)
-                .color(color),
-        );
-    }
-
-    let bar = bar.spacing(18).align_y(Alignment::Center).padding(Padding {
-        top: 9.0,
-        right: 18.0,
-        bottom: 9.0,
-        left: 18.0,
-    });
-
-    container(bar)
-        .width(Length::Fill)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(iced::Background::Color(t.rail)),
+            background: Some(iced::Background::Color(t.panel)),
             border: iced::Border {
                 color: t.line,
                 width: 1.0,
@@ -2476,7 +2535,7 @@ fn humanize_age(when: &chrono::DateTime<chrono::Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_options_fields, Animation, App};
+    use super::{parse_options_fields, App};
     use crate::{AppService, Store, Supervisor};
     use std::sync::Arc;
 
@@ -2536,7 +2595,6 @@ mod tests {
             unread_only: false,
             selected: 0,
             detail_open: false,
-            detail_slide: Animation::new(false),
             detail_md: Vec::new(),
             dark: false,
             reduced_motion: false,
@@ -2796,5 +2854,103 @@ mod tests {
         assert!(parse_options_fields("nope").is_err());
         assert!(parse_options_fields("=x").is_err());
         assert!(parse_options_fields("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reader_open_and_close_are_instant_and_scrollable_in_takeover() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        // Either motion mode opens/closes the reader instantly: the
+        // slide animation is gone, so `reduced_motion` no longer
+        // gates anything.
+        for reduced in [false, true] {
+            let mut app = bare_app();
+            app.reduced_motion = reduced;
+            let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+            let mut item = Item::new(ItemKey::new("slack-acme", "1"), EventKind::Message);
+            item.title = "hello".into();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            ingestor
+                .handle(PluginOutput::Batch(
+                    SyncBatch::new(
+                        "slack-acme",
+                        Some(new_snapshot_id()),
+                        vec![item],
+                        vec![],
+                        None,
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            app.reload();
+            app.set_detail(true);
+            assert!(app.detail_open, "reader opens (reduced={reduced})");
+            assert!(
+                app.detail.is_some(),
+                "thread card loads for the takeover (reduced={reduced})"
+            );
+            app.set_detail(false);
+            assert!(!app.detail_open && app.detail.is_none());
+        }
+    }
+
+    #[test]
+    fn reader_esc_and_palette_close() {
+        use iced::keyboard::key::{Key, Named};
+
+        let mut app = bare_app();
+        app.detail_open = true;
+        // Esc closes the reader (back affordance parity).
+        let _ = super::update(
+            &mut app,
+            super::Message::Key {
+                key: Key::Named(Named::Escape),
+                command: false,
+            },
+        );
+        assert!(!app.detail_open, "Esc closes the reader");
+
+        // Cmd+K must offer "Close reader" and executing it closes.
+        let mut app = bare_app();
+        app.detail_open = true;
+        let cmd = app
+            .palette_commands()
+            .into_iter()
+            .find(|c| c.label == "Close reader")
+            .expect("Close reader command");
+        let _ = super::update(&mut app, cmd.action.into_message());
+        assert!(!app.detail_open, "palette Close reader closes it");
+    }
+
+    #[test]
+    fn rail_drawer_toggle_via_cmd_b_and_palette() {
+        use iced::keyboard::key::Key;
+
+        let mut app = bare_app();
+        assert!(app.sidebar_open, "drawer starts open (first run)");
+        let _ = super::update(
+            &mut app,
+            super::Message::Key {
+                key: Key::Character("b".into()),
+                command: true,
+            },
+        );
+        assert!(!app.sidebar_open, "Cmd+B hides the drawer");
+        // Palette label follows state.
+        let ls = labels(&app);
+        assert!(ls.iter().any(|l| l == "Show sidebar"), "{ls:?}");
+
+        // Cmd+K 'Hide sidebar' when open.
+        let mut app = bare_app();
+        let cmd = app
+            .palette_commands()
+            .into_iter()
+            .find(|c| c.label == "Hide sidebar")
+            .expect("Hide sidebar command");
+        let _ = super::update(&mut app, cmd.action.into_message());
+        assert!(!app.sidebar_open);
     }
 }
