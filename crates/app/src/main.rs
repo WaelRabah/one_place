@@ -29,7 +29,7 @@ use one_place_core::config::{Config, SourceConfig};
 use one_place_core::store::{Counts, ItemRow, Keyset, PageQuery, Store};
 use one_place_core::supervisor::Supervisor;
 use one_place_core::triage::TriageAction;
-use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
+use one_place_sdk::{AuthAnswer, AuthPrompt, Cursor, EventKind, SyncState};
 
 use theme::Tokens;
 
@@ -83,33 +83,117 @@ fn load_or_seed_config() -> Config {
 }
 
 /// Legacy single-folder graph-mail sources and the folder their
-/// pre-multi-folder rows belong under: the source's legacy `folder`
-/// option (trimmed), defaulting to `inbox` when absent or blank.
+/// pre-multi-folder rows belong under, resolved per source in order:
+///
+/// 1. the source's legacy `folder` option (trimmed), when set;
+/// 2. else `inbox` — the historical default — when the source has no
+///    usable `folders` option (a legacy single-folder config);
+/// 3. else the folder recorded in the instance's stored cursor
+///    (via [`one_place_graph_mail::legacy_folder_from_cursor`]: the
+///    `legacy_folder` marker, else the top-level delta link's URL).
+///    When no cursor names an owner the source is SKIPPED (with a
+///    warning): its NULL-folder rows stay NULL rather than being
+///    misfiled under `inbox`, until the cursor records one.
+///
 /// Migration 0003 leaves legacy mail folders NULL because SQL cannot
 /// know this value; `App::new` backfills from here at open.
-fn legacy_graph_mail_folders(config: &Config) -> Vec<(String, String)> {
+/// `cursors` maps instance name -> stored cursor.
+fn legacy_graph_mail_folders(
+    config: &Config,
+    cursors: &BTreeMap<String, Cursor>,
+) -> Vec<(String, String)> {
     config
         .sources
         .iter()
         .filter(|(_, source)| source.plugin == "graph-mail")
-        .map(|(instance, source)| {
-            let folder = source
-                .options
-                .get("folder")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|folder| !folder.is_empty())
-                .unwrap_or("inbox");
-            (instance.clone(), folder.to_owned())
+        .filter_map(|(instance, source)| {
+            legacy_folder_for(instance, source, cursors.get(instance))
+                .map(|folder| (instance.clone(), folder))
         })
         .collect()
 }
 
+/// One graph-mail source's legacy folder; see
+/// [`legacy_graph_mail_folders`] for the resolution order.
+fn legacy_folder_for(
+    instance: &str,
+    source: &SourceConfig,
+    cursor: Option<&Cursor>,
+) -> Option<String> {
+    // 1. Explicit legacy `folder` option still configured.
+    if let Some(folder) = source
+        .options
+        .get("folder")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|folder| !folder.is_empty())
+    {
+        return Some(folder.to_owned());
+    }
+    // 2. Legacy single-folder config (no usable `folders` option):
+    //    the historical default.
+    if configured_folders(&source.options).is_empty() {
+        return Some("inbox".to_owned());
+    }
+    // 3. `folders` configured and `folder` dropped: only the stored
+    //    cursor can name the owner. Never assume `inbox` — a wrong
+    //    guess stamps another folder's NULL rows under inbox.
+    let folder = cursor.and_then(one_place_graph_mail::legacy_folder_from_cursor);
+    if folder.is_none() {
+        tracing::warn!(
+            instance,
+            "graph-mail legacy folder unknown; its NULL-folder mail rows \
+             stay NULL until the cursor records an owner"
+        );
+    }
+    folder
+}
+
+/// Non-blank folder names in a `folders` option (trimmed); empty when
+/// the option is absent, not an array, or holds no usable names.
+fn configured_folders(options: &toml::Table) -> Vec<String> {
+    options
+        .get("folders")
+        .and_then(|value| value.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .map(str::trim)
+                .filter(|folder| !folder.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Stamp NULL-folder legacy mail rows with each graph-mail source's
-/// legacy folder. Best effort per source: a failure logs and moves on,
-/// since the next sync's upserts carry real folders anyway.
+/// legacy folder. Best effort per source: a failure logs and moves
+/// on, since the next sync's upserts carry real folders anyway.
 fn backfill_legacy_mail_folders(store: &Store, config: &Config) {
-    for (instance, folder) in legacy_graph_mail_folders(config) {
+    // Cursors are only consulted for sources whose legacy `folder`
+    // option was dropped in favour of `folders`; loading them up
+    // front keeps the resolution helper pure and unit-testable.
+    let mut cursors: BTreeMap<String, Cursor> = BTreeMap::new();
+    for instance in config
+        .sources
+        .iter()
+        .filter(|(_, source)| source.plugin == "graph-mail")
+        .map(|(instance, _)| instance.clone())
+    {
+        match store.load_cursor(&instance) {
+            Ok(Some(cursor)) => {
+                cursors.insert(instance, cursor);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                instance,
+                "could not load cursor for legacy mail folder resolution"
+            ),
+        }
+    }
+    for (instance, folder) in legacy_graph_mail_folders(config, &cursors) {
         if let Err(e) = store.backfill_legacy_mail_folder(&instance, &folder) {
             tracing::warn!(error = %e, instance, folder, "legacy mail folder backfill failed");
         }
@@ -291,8 +375,8 @@ impl App {
 
         let config = load_or_seed_config();
         // Legacy mail rows kept a NULL folder through migration 0003;
-        // stamp each graph-mail instance's with its configured legacy
-        // folder now that the config is known.
+        // stamp each graph-mail instance's with its resolved legacy
+        // folder now that the config and cursors are known.
         backfill_legacy_mail_folders(app.store(), &config);
         let dark = config.ui.theme.as_deref() == Some("dark");
         let reduced_motion = config.ui.reduced_motion.unwrap_or(false);
@@ -2729,6 +2813,7 @@ mod tests {
     #[test]
     fn legacy_graph_mail_folders_come_from_legacy_folder_option() {
         use one_place_core::config::{Config, SourceConfig};
+        use one_place_sdk::Cursor;
         fn source(plugin: &str, options: toml::Table) -> SourceConfig {
             SourceConfig {
                 plugin: plugin.to_owned(),
@@ -2760,11 +2845,168 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            legacy_graph_mail_folders(&config),
+            legacy_graph_mail_folders(&config, &BTreeMap::<String, Cursor>::new()),
             vec![
                 ("mail-blank".to_owned(), "inbox".to_owned()),
                 ("mail-custom".to_owned(), "archive".to_owned()),
                 ("mail-default".to_owned(), "inbox".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_folders_with_folders_configured_resolve_from_the_cursor() {
+        use one_place_core::config::{Config, SourceConfig};
+        use one_place_sdk::Cursor;
+        fn graph_source(options: toml::Table) -> SourceConfig {
+            SourceConfig {
+                plugin: "graph-mail".to_owned(),
+                enabled: true,
+                options,
+            }
+        }
+        fn folders_option(names: &[&str]) -> toml::Table {
+            let mut options = toml::Table::new();
+            options.insert(
+                "folders".into(),
+                toml::Value::Array(
+                    names
+                        .iter()
+                        .map(|name| toml::Value::String((*name).to_owned()))
+                        .collect(),
+                ),
+            );
+            options
+        }
+        // `folders` configured, legacy `folder` line dropped.
+        let mut sources: BTreeMap<String, SourceConfig> = BTreeMap::new();
+        sources.insert(
+            "mail-link".into(),
+            graph_source(folders_option(&["inbox", "archive"])),
+        );
+        sources.insert(
+            "mail-marker".into(),
+            graph_source(folders_option(&["inbox", "archive"])),
+        );
+        sources.insert(
+            "mail-marker-wins".into(),
+            graph_source(folders_option(&["inbox"])),
+        );
+        sources.insert(
+            "mail-silent-cursor".into(),
+            graph_source(folders_option(&["inbox"])),
+        );
+        sources.insert(
+            "mail-blank-entries".into(),
+            graph_source(folders_option(&["  ", ""])),
+        );
+        let config = Config {
+            sources,
+            ..Default::default()
+        };
+
+        // The legacy top-level delta link's URL names the folder.
+        let mut from_link = Cursor::new();
+        from_link.set(
+            "delta_link",
+            "https://graph.microsoft.com/v1.0/me/mailFolders/archive/messages/delta?$deltatoken=old",
+        );
+        // The `legacy_folder` marker wins over the link URL, even when
+        // the link names a different (or unconfigured) folder.
+        let mut from_marker = Cursor::new();
+        from_marker.set(
+            "delta_link",
+            "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=old",
+        );
+        from_marker.set("legacy_folder", "archive");
+        // A cursor with per-folder links but no legacy marker and no
+        // top-level link carries no legacy information.
+        let mut silent = Cursor::new();
+        silent.set("folders.inbox.delta_link", "https://example/in");
+
+        let cursors: BTreeMap<String, Cursor> = BTreeMap::from([
+            ("mail-link".to_owned(), from_link),
+            ("mail-marker".to_owned(), from_marker.clone()),
+            // Marker alone, without any link, is enough.
+            ("mail-marker-wins".to_owned(), {
+                let mut cursor = Cursor::new();
+                cursor.set("legacy_folder", "archive");
+                cursor
+            }),
+            ("mail-silent-cursor".to_owned(), silent),
+        ]);
+        // mail-blank-entries has no cursor at all; blank `folders`
+        // entries count as no usable folders -> historical inbox.
+        assert_eq!(
+            legacy_graph_mail_folders(&config, &cursors),
+            vec![
+                ("mail-blank-entries".to_owned(), "inbox".to_owned()),
+                ("mail-link".to_owned(), "archive".to_owned()),
+                ("mail-marker".to_owned(), "archive".to_owned()),
+                ("mail-marker-wins".to_owned(), "archive".to_owned()),
+                // Unknown owner and no cursor: skipped, never inbox.
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_folder_resolution_reads_the_stored_cursor() {
+        use one_place_core::config::{Config, SourceConfig};
+        use one_place_core::store;
+        use one_place_sdk::Cursor;
+        // Seed a real temp store cursor the way the supervisor does.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(Some(&dir.path().join("t.sqlite3"))).expect("open temp store");
+        let mut cursor = Cursor::new();
+        cursor.set(
+            "delta_link",
+            "https://graph.microsoft.com/v1.0/me/mailFolders/archive/messages/delta?$deltatoken=old",
+        );
+        store
+            .with_tx(|tx| store::save_cursor(tx, "mail-a", &cursor))
+            .expect("seed cursor");
+        // And a second instance with no cursor at all.
+        let loaded = store
+            .load_cursor("mail-a")
+            .expect("load cursor")
+            .expect("seeded cursor");
+        let cursors: BTreeMap<String, Cursor> = BTreeMap::from([("mail-a".to_owned(), loaded)]);
+        let mut options = toml::Table::new();
+        options.insert(
+            "folders".into(),
+            toml::Value::Array(vec![
+                toml::Value::String("inbox".into()),
+                toml::Value::String("archive".into()),
+            ]),
+        );
+        let config = Config {
+            sources: BTreeMap::from([
+                (
+                    "mail-a".to_owned(),
+                    SourceConfig {
+                        plugin: "graph-mail".to_owned(),
+                        enabled: true,
+                        options,
+                    },
+                ),
+                (
+                    "mail-b".to_owned(),
+                    SourceConfig {
+                        plugin: "graph-mail".to_owned(),
+                        enabled: true,
+                        options: toml::Table::new(),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        // mail-a resolves to archive from the stored cursor; mail-b is
+        // a legacy single-folder config without options -> inbox.
+        assert_eq!(
+            legacy_graph_mail_folders(&config, &cursors),
+            vec![
+                ("mail-a".to_owned(), "archive".to_owned()),
+                ("mail-b".to_owned(), "inbox".to_owned()),
             ]
         );
     }
