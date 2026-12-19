@@ -494,6 +494,16 @@ pub fn upsert_source(tx: &Transaction, instance: &str, plugin: &str) -> Result<(
     Ok(())
 }
 
+/// Make sure a sources row exists for an instance without touching the
+/// plugin name or health an earlier configuration wrote.
+pub fn ensure_source(tx: &Transaction, instance: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO sources (instance, plugin) VALUES (?1, '')",
+        rusqlite::params![instance],
+    )?;
+    Ok(())
+}
+
 /// Record health reported by the supervisor.
 pub fn set_source_health(
     tx: &Transaction,
