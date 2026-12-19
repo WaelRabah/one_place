@@ -25,6 +25,7 @@
 //!
 //! Cursor (documented in the SDK): `{ "delta_link": string? }`.
 
+pub mod html;
 pub mod model;
 
 use std::time::Duration;

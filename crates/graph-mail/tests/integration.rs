@@ -36,7 +36,13 @@ fn mail(id: &str, subject: &str, read: bool, importance: &str) -> serde_json::Va
     serde_json::json!({
         "id": id,
         "subject": subject,
-        "body": { "contentType": "text", "content": format!("body of {id}") },
+        "body": if id == "m3" {
+            // One mail arrives as HTML: proves the in-plugin conversion
+            // (step 15) end-to-end — Markdown in the read model.
+            serde_json::json!({ "contentType": "html", "content": "<p>lunch at <b>12:30</b> &amp; catch up?</p>" })
+        } else {
+            serde_json::json!({ "contentType": "text", "content": format!("body of {id}") })
+        },
         "from": { "emailAddress": { "name": "Dana Chen", "address": "dana@acme.io" } },
         "receivedDateTime": format!("2026-12-18T09:3{}:00Z", id.chars().last().unwrap()),
         "isRead": read,
@@ -314,6 +320,10 @@ async fn device_code_login_snapshot_and_delta_sync() {
     assert!(
         !page("m1").unwrap().unread(),
         "isRead=true arrives read (wire fields fully mapped)"
+    );
+    assert!(
+        page("m3").unwrap().body_md.contains("**12:30** & catch up"),
+        "HTML body converted to Markdown in the read model"
     );
     let urgent = page("m2").expect("urgent mail");
     assert!(urgent.unread(), "isRead=false arrives unread");

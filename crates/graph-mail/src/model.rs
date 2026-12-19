@@ -174,9 +174,11 @@ pub fn map_mail(instance: &str, raw: &RawMessage) -> Item {
         .unwrap_or_else(|| "(no subject)".into());
     item.body = match raw.body.as_ref().map(|b| b.content_type.as_str()) {
         Some("text") => Body::plain(raw.body.as_ref().expect("checked").content.clone()),
-        // HTML bodies convert to Markdown in step 15; until then the
-        // subject line carries the signal.
-        _ => Body::plain(""),
+        // HTML converts to Markdown here — no web markup crosses the
+        // plugin boundary (SDK contract, step 15).
+        _ => Body::markdown(crate::html::html_to_markdown(
+            raw.body.as_ref().map(|b| b.content.as_str()).unwrap_or(""),
+        )),
     };
     item.url = raw.web_link.clone();
     item.thread_id = Some(
@@ -242,13 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn html_body_is_empty_until_step_15() {
+    fn html_body_converts_to_markdown() {
         let mut raw = mail("m3", Some("rendered newsletter"), None, false);
         raw.body = Some(RawBody {
             content_type: "html".into(),
-            content: "<p>hello</p>".into(),
+            content: "<p>hello <b>world</b> &amp; welcome</p>".into(),
         });
         let item = map_mail("work-mail", &raw);
-        assert!(item.body.is_empty());
+        assert!(item.body.is_markdown());
+        assert_eq!(item.body.as_str(), "hello **world** & welcome");
     }
 }
