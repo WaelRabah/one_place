@@ -2,9 +2,9 @@
 //!
 //! A cursor is a structured map — never a bare opaque string — so plugins
 //! can keep several independent markers in one cursor (Slack keeps a
-//! per-channel `latest` timestamp; Graph keeps a `delta_link`; GitHub
-//! keeps an `etag`). The host stores it as JSON, opaque to the host except
-//! for size.
+//! per-channel `latest` timestamp; Graph keeps per-folder `delta_link`s;
+//! GitHub keeps an `etag`). The host stores it as JSON, opaque to the host
+//! except for size.
 //!
 //! Documented per-plugin shapes:
 //!
@@ -15,8 +15,10 @@
 //! - `slack`: `{ "channels": { "<id>": { "latest": string } },
 //!   "threads": { "<thread_ts>": { "latest": string } } }` — persisted
 //!   read position per channel and per thread.
-//! - `graph-mail`: `{ "delta_link": string?, "next_link": string? }` —
-//!   OData delta pagination links.
+//! - `graph-mail`: `{ "folders": { "<folder>": { "delta_link": string? } } }` —
+//!   OData delta link per mail folder. Legacy single-folder cursors may
+//!   still carry a top-level `"delta_link"`; the plugin migrates it on the
+//!   next write.
 
 use serde_json::Value;
 
@@ -101,6 +103,15 @@ impl Cursor {
         }
     }
 
+    /// Remove a dotted path; a missing path is a no-op. Parent maps left
+    /// empty are pruned.
+    pub fn remove(&mut self, path: &str) {
+        let segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        if !segments.is_empty() {
+            remove_path(&mut self.map, &segments);
+        }
+    }
+
     /// Replace one top-level key with another cursor's value for it
     /// (merge-in of a single provider marker).
     pub fn merge_key(&mut self, key: &str, other: &Cursor) {
@@ -112,6 +123,23 @@ impl Cursor {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
+}
+
+fn remove_path(map: &mut serde_json::Map<String, Value>, segments: &[&str]) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return map.remove(*first).is_some();
+    }
+    let Some(child) = map.get_mut(*first).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let removed = remove_path(child, rest);
+    if child.is_empty() {
+        map.remove(*first);
+    }
+    removed
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -184,6 +212,31 @@ mod tests {
         assert_eq!(base.get_str("etag"), Some("new"));
         assert!(base.get("unrelated").is_none());
         assert_eq!(base.get_str("marker"), Some("keep"));
+    }
+
+    #[test]
+    fn remove_deletes_nested_paths_and_prunes_empty_parents() {
+        let mut cursor = Cursor::new();
+        cursor.set("delta_link", "legacy");
+        cursor.set("folders.inbox.delta_link", "inbox-link");
+        cursor.set("folders.sentitems.delta_link", "sent-link");
+
+        cursor.remove("delta_link");
+        assert!(cursor.get("delta_link").is_none());
+
+        cursor.remove("folders.inbox.delta_link");
+        assert!(cursor.get("folders.inbox").is_none(), "empty parent pruned");
+        assert_eq!(
+            cursor.get_str("folders.sentitems.delta_link"),
+            Some("sent-link"),
+            "sibling folder kept"
+        );
+
+        cursor.remove("folders.sentitems.delta_link");
+        assert!(cursor.get("folders").is_none(), "empty top parent pruned");
+
+        cursor.remove("missing.path");
+        assert!(cursor.is_empty());
     }
 
     #[test]

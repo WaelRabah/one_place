@@ -102,6 +102,14 @@ impl Default for Body {
     }
 }
 
+/// One attachment on an item (metadata only — never the content bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Attachment {
+    pub name: String,
+    pub size_bytes: Option<i64>,
+    pub content_type: Option<String>,
+}
+
 /// One normalized work-communication event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
@@ -131,6 +139,16 @@ pub struct Item {
     /// This item specifically needs the user ("needs you": direct mention,
     /// review requested of them, …). Drives the accent styling.
     pub attention: bool,
+    /// Provider folder label (e.g. Graph `inbox`, `sentitems`); `None`
+    /// for non-mail items.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Recipient display strings (to then cc, where the provider has them).
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    /// Attachments (metadata only).
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 impl Item {
@@ -147,6 +165,9 @@ impl Item {
             occurred_at: Utc::now(),
             source_unread: false,
             attention: false,
+            folder: None,
+            recipients: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 }
@@ -180,5 +201,52 @@ mod tests {
         assert!(set.insert(ItemKey::new("a", "1")));
         assert!(!set.insert(ItemKey::new("a", "1")));
         assert!(set.insert(ItemKey::new("b", "1")));
+    }
+
+    #[test]
+    fn old_json_without_new_fields_still_deserializes() {
+        // Pre-folder/recipients/attachments payload: the new fields default.
+        let old = r#"{
+            "key": {"instance": "work-mail", "native_id": "m1"},
+            "kind": "mail",
+            "actor": "Dana Chen",
+            "title": "Q4 planning",
+            "body": {"Markdown": "see attachment"},
+            "url": null,
+            "thread_id": "conv-1",
+            "thread_order": 0,
+            "occurred_at": "2026-12-18T09:30:00Z",
+            "source_unread": true,
+            "attention": false
+        }"#;
+        let item: Item = serde_json::from_str(old).expect("old JSON parses");
+        assert_eq!(item.folder, None);
+        assert!(item.recipients.is_empty());
+        assert!(item.attachments.is_empty());
+    }
+
+    #[test]
+    fn new_fields_roundtrip_serde() {
+        let mut item = Item::new(ItemKey::new("work-mail", "m2"), EventKind::Mail);
+        item.folder = Some("sentitems".into());
+        item.recipients = vec!["Pat Doe".into(), "boss@acme.io".into()];
+        item.attachments = vec![Attachment {
+            name: "report.pdf".into(),
+            size_bytes: Some(123_456),
+            content_type: Some("application/pdf".into()),
+        }];
+        let json = serde_json::to_string(&item).expect("serializes");
+        let back: Item = serde_json::from_str(&json).expect("round-trips");
+        assert_eq!(back.folder.as_deref(), Some("sentitems"));
+        assert_eq!(back.recipients, item.recipients);
+        assert_eq!(back.attachments, item.attachments);
+    }
+
+    #[test]
+    fn item_new_defaults_folder_recipients_attachments() {
+        let item = Item::new(ItemKey::new("a", "1"), EventKind::Message);
+        assert_eq!(item.folder, None);
+        assert!(item.recipients.is_empty());
+        assert!(item.attachments.is_empty());
     }
 }
