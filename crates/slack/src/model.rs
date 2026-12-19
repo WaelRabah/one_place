@@ -568,16 +568,25 @@ pub fn render_mrkdwn(text: &str, identities: &std::collections::HashMap<String, 
 
 /// Render one `<…>` token's inner text (angle brackets stripped).
 fn render_token(inner: &str, identities: &std::collections::HashMap<String, String>) -> String {
-    // User mention: @U123 or @U123|label
+    // User mention: @U123 or @U123|label. Identity cache wins; an
+    // unknown user still renders from the token's own label
+    // (`<@U999|wael>` -> `@wael`) instead of discarding it for the id.
     if let Some(body) = inner.strip_prefix('@') {
-        let (id, _label) = body.split_once('|').unwrap_or((body, ""));
-        let name = identities.get(id).map(|n| n.as_str()).unwrap_or(id);
+        let (id, label) = body.split_once('|').unwrap_or((body, ""));
+        let name = identities
+            .get(id)
+            .map(|n| n.as_str())
+            .filter(|n| !n.is_empty())
+            .or(if label.is_empty() { None } else { Some(label) })
+            .unwrap_or(id);
         return format!("@{name}");
     }
-    // Channel link: #C123 or #C123|general
+    // Channel link: #C123, #C123|general, or #C123| (empty label ->
+    // the id, pipe dropped).
     if let Some(body) = inner.strip_prefix('#') {
         return match body.split_once('|') {
             Some((_, label)) if !label.is_empty() => format!("#{label}"),
+            Some((id, _)) => format!("#{id}"),
             _ => format!("#{body}"),
         };
     }
@@ -947,6 +956,10 @@ mod tests {
         assert_eq!(render_mrkdwn("<@U1> hi", &ids), "@Wael hi");
         assert_eq!(render_mrkdwn("<@U999> hi", &ids), "@U999 hi");
         assert_eq!(render_mrkdwn("<@U1|wael> hi", &ids), "@Wael hi");
+        // Unknown user WITH a label: the label wins over the bare id.
+        assert_eq!(render_mrkdwn("<@U999|wael> hi", &ids), "@wael hi");
+        // Unknown user, empty label: id (pipe dropped).
+        assert_eq!(render_mrkdwn("<@U999|> hi", &ids), "@U999 hi");
     }
 
     #[test]
@@ -954,6 +967,8 @@ mod tests {
         let ids = identities();
         assert_eq!(render_mrkdwn("see <#C1|general>", &ids), "see #general");
         assert_eq!(render_mrkdwn("see <#C1>", &ids), "see #C1");
+        // Empty label: id, trailing pipe dropped.
+        assert_eq!(render_mrkdwn("see <#C1|>", &ids), "see #C1");
     }
 
     #[test]

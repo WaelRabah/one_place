@@ -481,6 +481,17 @@ impl App {
             None => Vec::new(),
         };
         self.detail_md = self.detail_mds.first().cloned().unwrap_or_default();
+        // Fallback: when the thread reload came up empty (error or
+        // missing row), `detail_pane` still renders the selected row —
+        // parse THAT row's body into `detail_md` here (the pane borrows
+        // UI state, so the parse cannot live in the view) instead of
+        // leaving the cleared empty parse, which rendered a blank card.
+        if self.detail.is_none() {
+            if let Some(row) = self.selected_row() {
+                let body_md = row.body_md.clone();
+                self.detail_md = markdown::parse(&body_md).collect();
+            }
+        }
     }
 
     fn selected_row(&self) -> Option<&ItemRow> {
@@ -2279,7 +2290,8 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
     ];
 
     // Root body, rendered as markdown (pre-parsed in `reload_detail` so
-    // the element borrows UI state, not a local).
+    // the element borrows UI state, not a local; the fallback parse of
+    // the selected row also happens there — see `reload_detail`).
     let body_card = container(
         scrollable(
             markdown::view(state.detail_md.iter(), current_theme(state)).map(Message::OpenUrl),
