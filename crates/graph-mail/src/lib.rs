@@ -439,12 +439,33 @@ async fn refresh_access(
     Ok(access_tokens(tokens))
 }
 
+/// Percent-encode a Graph URL path segment (RFC 3986): every UTF-8
+/// byte outside the unreserved set `A-Z a-z 0-9 - _ . ~` becomes
+/// `%XX`. Configured folder names come from user config and may hold
+/// spaces or non-ASCII (`My Folder`), which a raw interpolation turns
+/// into an invalid URL and a failed whole-source sync. Only the URL
+/// path is encoded — cursor keys (`folders.{folder}.delta_link`),
+/// `item.folder`, removal scoping and log messages keep the raw name.
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// The folder-scoped messages URL with select + paging. The
 /// `$expand=attachments(...)` is load-bearing: Graph returns an empty
 /// `attachments` collection for a bare `$select` even when
 /// `hasAttachments` is selected, so without the expand the item's
 /// attachment metadata (§3 read-only mail reading) never arrives.
 fn messages_url(options: &GraphOptions, folder: &str, top: usize) -> String {
+    let folder = encode_path_segment(folder);
     format!(
         "{}/v1.0/me/mailFolders/{folder}/messages?$select=id,subject,body,from,receivedDateTime,isRead,webLink,conversationId,importance,toRecipients,ccRecipients,hasAttachments,sentDateTime&$expand=attachments($select=name,size,contentType,isInline)&$top={top}&$orderby=receivedDateTime desc",
         options.graph_base.trim_end_matches('/'),
@@ -465,6 +486,7 @@ fn attachments_url(options: &GraphOptions, message_id: &str) -> String {
 /// The folder's delta endpoint anchored now: the returned link starts the
 /// next incremental sweep from this moment.
 fn delta_latest_url(options: &GraphOptions, folder: &str) -> String {
+    let folder = encode_path_segment(folder);
     format!(
         "{}/v1.0/me/mailFolders/{folder}/messages/delta?$deltaToken=latest",
         options.graph_base.trim_end_matches('/'),
@@ -839,6 +861,68 @@ mod tests {
         assert_eq!(
             attachments_url(&options, "m-42"),
             "https://graph.test/v1.0/me/messages/m-42/attachments?$select=name,size,contentType,isInline"
+        );
+    }
+
+    #[test]
+    fn folder_url_segments_are_percent_encoded() {
+        let options = options(&["inbox", "My Folder", "Überordner"]);
+
+        // A space or non-ASCII in a configured folder must not break
+        // the URL: the segment is percent-encoded, everything else in
+        // the URL (host, query params) stays intact.
+        let messages = messages_url(&options, "My Folder", 7);
+        assert!(
+            messages.starts_with(
+                "https://graph.test/v1.0/me/mailFolders/My%20Folder/messages?$select="
+            ),
+            "{messages}"
+        );
+        assert!(
+            messages.contains("$select=id,subject,body,from,receivedDateTime"),
+            "query params survive encoding: {messages}"
+        );
+        assert!(
+            messages.contains("$expand=attachments($select=name,size,contentType,isInline)"),
+            "{messages}"
+        );
+        assert!(messages.ends_with("&$top=7&$orderby=receivedDateTime desc"));
+
+        let non_ascii = messages_url(&options, "Überordner", 7);
+        assert!(
+            non_ascii.starts_with(
+                "https://graph.test/v1.0/me/mailFolders/%C3%9Cberordner/messages?$select="
+            ),
+            "non-ASCII folder encoded as UTF-8 percent escapes: {non_ascii}"
+        );
+        assert!(
+            non_ascii.ends_with("&$top=7&$orderby=receivedDateTime desc"),
+            "{non_ascii}"
+        );
+
+        assert_eq!(
+            delta_latest_url(&options, "My Folder"),
+            "https://graph.test/v1.0/me/mailFolders/My%20Folder/messages/delta?$deltaToken=latest"
+        );
+        assert_eq!(
+            delta_latest_url(&options, "Überordner"),
+            "https://graph.test/v1.0/me/mailFolders/%C3%9Cberordner/messages/delta?$deltaToken=latest"
+        );
+
+        // Plain names and unreserved characters pass through raw.
+        assert_eq!(
+            delta_latest_url(&options, "inbox"),
+            "https://graph.test/v1.0/me/mailFolders/inbox/messages/delta?$deltaToken=latest"
+        );
+        assert!(
+            messages_url(&options, "a-b_c.~z", 3).contains("/mailFolders/a-b_c.~z/messages?"),
+            "RFC 3986 unreserved characters stay unencoded"
+        );
+
+        // The RAW folder still keys the cursor path.
+        assert_eq!(
+            folder_delta_path("My Folder"),
+            "folders.My Folder.delta_link"
         );
     }
 

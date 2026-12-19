@@ -39,6 +39,9 @@ struct FakeState {
     /// archive's delta upserts it and inbox's delta reports @removed
     /// for it — all in one sweep round, archive ordered first.
     moved_mail: AtomicBool,
+    /// "My Folder" delta gains a new mail once set — used by the
+    /// spaced-folder sync test's restart round.
+    new_spacey_mail: AtomicBool,
 }
 
 fn mail(id: &str, subject: &str, read: bool, importance: &str) -> serde_json::Value {
@@ -201,6 +204,7 @@ impl FakeGraph {
         let Some(folder) = mail_folder(path) else {
             return ("404 Not Found", "{}".into());
         };
+        let folder = folder.as_str();
         if path.ends_with("/messages/delta") {
             return self.respond_delta(folder, query);
         }
@@ -213,14 +217,16 @@ impl FakeGraph {
     fn respond_delta(&self, folder: &str, query: &str) -> (&'static str, String) {
         let link = |token: &str| {
             format!(
-                "{}/v1.0/me/mailFolders/{folder}/messages/delta?%24deltatoken={token}",
-                self.base_url()
+                "{}/v1.0/me/mailFolders/{}/messages/delta?%24deltatoken={token}",
+                self.base_url(),
+                encode_path(folder)
             )
         };
         let latest_token = match folder {
             "inbox" => "A2",
             "sentitems" => "S2",
             "archive" => "AR2",
+            "My Folder" => "MF2",
             _ => return ("404 Not Found", "{}".into()),
         };
         if query.contains("deltaToken=latest") {
@@ -328,6 +334,30 @@ impl FakeGraph {
                     .to_string(),
                 )
             }
+            // Custom folder with a space in its name: proves the
+            // encoded path segment routes after percent-decoding, and
+            // the delta link the fake hands back carries the encoded
+            // segment (as real Graph does) for the next sweep round.
+            "My Folder" => {
+                if self.state.new_spacey_mail.load(Ordering::SeqCst) {
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [mail("f2", "spaces still sync", false, "normal")],
+                            "@odata.deltaLink": link("MF3")
+                        })
+                        .to_string(),
+                    );
+                }
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "value": [],
+                        "@odata.deltaLink": link("MF2")
+                    })
+                    .to_string(),
+                )
+            }
             _ => ("404 Not Found", "{}".into()),
         }
     }
@@ -381,15 +411,66 @@ impl FakeGraph {
             // move test seeds its m2 row directly and only exercises
             // the delta sweeps.
             "archive" => ("200 OK", serde_json::json!({ "value": [] }).to_string()),
+            "My Folder" => (
+                "200 OK",
+                serde_json::json!({
+                    "value": [maybe_expand(mail("f1", "hello from a spaced folder", false, "normal"))],
+                })
+                .to_string(),
+            ),
             _ => ("404 Not Found", "{}".into()),
         }
     }
 }
 
-fn mail_folder(path: &str) -> Option<&str> {
+fn mail_folder(path: &str) -> Option<String> {
     let rest = path.split("/mailFolders/").nth(1)?;
     let folder = rest.split('/').next()?;
-    (!folder.is_empty()).then_some(folder)
+    (!folder.is_empty()).then(|| percent_decode(folder))
+}
+
+/// Percent-decode ONE URL path segment (`My%20Folder` -> `My Folder`),
+/// mirroring the decode a real Graph front end performs before routing.
+fn percent_decode(segment: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode a URL path segment (what the plugin must do — and
+/// real Graph echoes back in `@odata.deltaLink`): everything outside
+/// RFC 3986 unreserved `A-Z a-z 0-9 - _ . ~` becomes `%XX`.
+fn encode_path(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn tokens(origin: &str) -> serde_json::Value {
@@ -1304,4 +1385,181 @@ async fn cross_folder_move_survives_later_folder_removal() {
         .unwrap()
         .expect("moved message must survive the inbox @removed");
     assert_eq!(row.folder.as_deref(), Some("archive"));
+}
+
+/// A configured folder with a space in its name syncs end to end: the
+/// plugin percent-encodes the path segment in every Graph URL, the
+/// fake routes it after decoding (as real Graph does), and the raw
+/// name still keys the cursor and stamps `item.folder`.
+#[tokio::test]
+async fn syncs_folder_with_space_in_its_name() {
+    let server = FakeGraph::spawn();
+    let state = Arc::clone(&server.state);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // --- First run: snapshot the spaced folder. ---
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        Default::default(),
+                        Some(&["My Folder"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut done = None;
+    let mut cursor = None;
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_some(), "first run stages a snapshot");
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone {
+                snapshot_id,
+                cursor: committed,
+                ..
+            } => {
+                done = Some(snapshot_id);
+                cursor = committed;
+                break;
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    let cursor = cursor.expect("cursor committed");
+    let link = cursor
+        .get_str("folders.My Folder.delta_link")
+        .expect("cursor keys the RAW folder name");
+    assert!(
+        link.contains("/mailFolders/My%20Folder/messages/delta"),
+        "the fake (like real Graph) hands back an encoded segment: {link}"
+    );
+    let report = ingestor
+        .handle(PluginOutput::SnapshotDone {
+            instance: "work-mail".into(),
+            snapshot_id: done.unwrap(),
+            cursor: Some(cursor),
+        })
+        .unwrap();
+    assert!(report.cursor_saved, "snapshot reconciles and commits");
+
+    let rows = ingestor
+        .store()
+        .page(&PageQuery {
+            limit: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    let f1 = rows.iter().find(|r| r.native_id == "f1").expect("f1 row");
+    assert_eq!(
+        f1.folder.as_deref(),
+        Some("My Folder"),
+        "stored item.folder keeps the RAW name"
+    );
+    assert!(f1.unread());
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // --- Restart: the stored cursor (encoded segment in the link)
+    // drives a delta sweep that must still route to the folder. ---
+    let stored_cursor = ingestor
+        .store()
+        .load_cursor("work-mail")
+        .unwrap()
+        .expect("cursor saved");
+    state.new_spacey_mail.store(true, Ordering::SeqCst);
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        stored_cursor,
+                        Some(&["My Folder"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut swept = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !swept {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no spaced-folder delta batch"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_none(), "restart sweeps incrementally");
+                swept = batch.items.iter().any(|i| i.key.native_id == "f2");
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("a cursor with a link must delta-sweep, not snapshot")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    let f2 = ingestor
+        .store()
+        .get_item("work-mail", "f2")
+        .unwrap()
+        .expect("delta mail landed");
+    assert_eq!(f2.folder.as_deref(), Some("My Folder"));
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    assert!(
+        stored
+            .get_str("folders.My Folder.delta_link")
+            .unwrap()
+            .contains("MF3"),
+        "the swept link commits under the raw cursor key"
+    );
 }
