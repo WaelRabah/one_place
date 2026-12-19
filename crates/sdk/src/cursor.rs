@@ -61,6 +61,11 @@ impl Cursor {
         Some(current)
     }
 
+    // Look up a dotted path (`"channels.C123.latest"`).
+    pub fn get_f64(&self, path: &str) -> Option<f64> {
+        self.get(path).and_then(Value::as_f64)
+    }
+
     pub fn get_str(&self, path: &str) -> Option<&str> {
         self.get(path).and_then(Value::as_str)
     }
