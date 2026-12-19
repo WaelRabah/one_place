@@ -27,14 +27,32 @@ use one_place_slack::SlackPlugin;
 /// `(channel, limit, had_cursor, oldest)`.
 type PageRequest = (String, usize, bool, Option<String>);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct FakeConfig {
     channels: HashMap<String, Vec<serde_json::Value>>,
     fail_on_page: Option<usize>,
     fail_channel: Option<String>,
     /// Mutable switch for the failure injection (heal mid-test).
     fail_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Per-server switch: when true, the default C1/D1 fixtures serve
+    /// an extra "new" message (the delta arrival). Scoped to this
+    /// `FakeSlack` instance so parallel tests cannot flip each
+    /// other's fixtures.
+    new_message: Arc<AtomicBool>,
     page_requests: Arc<Mutex<Vec<PageRequest>>>,
+}
+
+impl Default for FakeConfig {
+    fn default() -> Self {
+        Self {
+            channels: HashMap::new(),
+            fail_on_page: None,
+            fail_channel: None,
+            fail_enabled: None,
+            new_message: Arc::new(AtomicBool::new(false)),
+            page_requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 struct FakeSlack {
@@ -57,6 +75,12 @@ impl FakeSlack {
 
     fn base_url(&self) -> String {
         format!("http://{}", self.listener.local_addr().unwrap())
+    }
+
+    /// Flip this server's "serve a new message" switch (scoped per
+    /// instance — never touches other tests' servers).
+    fn set_new_message(&self, on: bool) {
+        self.config.new_message.store(on, Ordering::SeqCst);
     }
 
     fn serve(&self) {
@@ -97,7 +121,7 @@ impl FakeSlack {
                 oldest.as_deref(),
                 cursor.as_deref(),
                 limit,
-                NEW_MESSAGE.load(Ordering::SeqCst),
+                self.config.new_message.load(Ordering::SeqCst),
             );
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -303,8 +327,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-static NEW_MESSAGE: AtomicBool = AtomicBool::new(false);
-
 // ---------------------------------------------------------------------------
 // Shared test plumbing
 // ---------------------------------------------------------------------------
@@ -337,8 +359,8 @@ fn msg(ts: &str, text: &str, user: &str) -> serde_json::Value {
 }
 
 /// Deterministic DM fixture for the bulk tests: exactly one message,
-/// independent of the shared `NEW_MESSAGE` flag the legacy tests flip
-/// (which otherwise races under parallel test execution).
+/// independent of the per-server "new message" switch the legacy test
+/// flips (which would otherwise race under parallel test execution).
 fn dm_fixture() -> Vec<serde_json::Value> {
     vec![msg("1712345999.000300", "vendor quote attached", "U77")]
 }
@@ -421,24 +443,12 @@ async fn collect_until(
     }
 }
 
-/// Reset the process-global `NEW_MESSAGE` flag. It leaks across
-/// tests running in parallel (and across the sequential ones): a
-/// test that leaves it `true` makes the DEFAULT FakeSlack fixtures
-/// serve extra "new" messages to every later test's backfill — the
-/// root cause of the socket test's isolation flake. Every test
-/// whose fixtures depend on it (all of them, directly or via the
-/// defaults) resets it to `false` at start.
-fn reset_new_message() {
-    NEW_MESSAGE.store(false, Ordering::SeqCst);
-}
-
 fn cursor_latest(cursor: &one_place_sdk::Cursor, channel: &str) -> Option<f64> {
     cursor.get_f64(&format!("channels.{channel}.latest"))
 }
 
 #[tokio::test]
 async fn backfill_snapshot_then_delta_arrives_unread() {
-    reset_new_message();
     let server = FakeSlack::spawn();
 
     let dir = tempfile::tempdir().unwrap();
@@ -563,8 +573,8 @@ async fn backfill_snapshot_then_delta_arrives_unread() {
         thread.len()
     );
 
-    // The server now serves one new message per conversation.
-    NEW_MESSAGE.store(true, Ordering::SeqCst);
+    // This server now serves one new message per conversation.
+    server.set_new_message(true);
 
     // Refresh -> delta batch: new messages arrive UNREAD.
     control_tx.send(ControlMsg::Refresh).await.unwrap();
@@ -631,12 +641,12 @@ fn events_envelope(id: &str, event: serde_json::Value) -> serde_json::Value {
 
 #[tokio::test]
 async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
-    reset_new_message();
-    // Custom fixtures identical to the defaults MINUS the shared
-    // NEW_MESSAGE sensitivity: a parallel legacy test flipping the
-    // process-global flag mid-run must not perturb this test's
-    // backfill (its Refresh store-unchanged assertion keys off the
-    // exact post-backfill row count).
+    // Custom fixtures identical to the defaults minus the default
+    // fixtures' "new message" sensitivity: this server's own switch
+    // stays off whatever the parallel legacy test does with its
+    // server, so this test's backfill is unperturbed (its Refresh
+    // store-unchanged assertion keys off the exact post-backfill
+    // row count).
     let mut config = FakeConfig::default();
     config.channels.insert(
         "C1".into(),
@@ -825,8 +835,9 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
     // with nothing to ride on (see `poll_incremental`'s tail
     // emission) — so this wait no longer depends on a batch
     // *arriving* by luck (the old code timed out deterministically
-    // in isolation: with NEW_MESSAGE reset false, the poll found
-    // nothing new and emitted nothing at all). Absent that batch,
+    // in isolation: with this server's new-message switch off, the
+    // poll found nothing new and emitted nothing at all). Absent
+    // that batch,
     // fall back to the store-unchanged assertion below over a short
     // settle window, so a regression to silent polls still fails
     // loudly here instead of hanging.
@@ -877,7 +888,6 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
 /// watermark lands exactly on the max fetched ts.
 #[tokio::test]
 async fn delta_paginates_beyond_200_with_zero_loss_and_watermark_at_max() {
-    reset_new_message();
     // 450 messages: page 1 (200 newest), page 2 (200), page 3 (50).
     let base = 1_712_400_000.0;
     let (bulk, max_ts) = bulk_messages(base, 450);
@@ -1012,7 +1022,6 @@ async fn delta_paginates_beyond_200_with_zero_loss_and_watermark_at_max() {
 /// `history_limit` doc in model.rs.)
 #[tokio::test]
 async fn delta_page_failure_leaves_watermark_unchanged() {
-    reset_new_message();
     let base = 1_712_400_000.0;
     let (bulk, max_ts) = bulk_messages(base, 450);
     let start_wm = base - 1.0;
@@ -1135,7 +1144,6 @@ async fn delta_page_failure_leaves_watermark_unchanged() {
 /// store count matches the emitted total.
 #[tokio::test]
 async fn emitted_batches_never_exceed_400_and_store_matches() {
-    reset_new_message();
     let base = 1_712_400_000.0;
     let (bulk, _max_ts) = bulk_messages(base, 1000);
     let mut config = FakeConfig::default();
@@ -1237,7 +1245,6 @@ struct SocketSetup {
 
 fn socket_test_setup() -> (SocketSetup, Ingestor) {
     let server = FakeSlack::spawn();
-    reset_new_message();
 
     let dir = tempfile::tempdir().unwrap();
     // Leak the tempdir path's lifetime into the store path: the store
@@ -1456,7 +1463,6 @@ async fn socket_out_of_order_older_message_is_retained() {
 #[tokio::test]
 async fn backfill_stores_conversation_id_and_context_label() {
     let server = FakeSlack::spawn();
-    reset_new_message();
 
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
@@ -1550,7 +1556,6 @@ async fn backfill_stores_conversation_id_and_context_label() {
 /// fails C1 page 2; D1 (B) completes on the first sync.
 #[tokio::test]
 async fn truncated_backfill_retries_as_read_and_completed_channel_not_refetched() {
-    reset_new_message();
     let a_base = 1_712_400_000.0;
     let (bulk_a, a_max) = bulk_messages(a_base, 450); // 3 pages: page 2 fails
     let fail_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
