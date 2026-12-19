@@ -781,6 +781,13 @@ pub struct PageQuery {
     /// Only items in this conversation (`conversation_id = ?`). `None`
     /// (the default) does not filter by conversation.
     pub conversation_id: Option<String>,
+    /// Order direction. `false` (the default) is inbox order —
+    /// `occurred_at DESC, instance DESC, native_id DESC`. `true` is
+    /// chronological order (all three `ASC`) for reading a
+    /// conversation oldest-first. `before` is a keyset position in
+    /// either direction: the comparison flips with the order, so
+    /// callers page through either way by passing the last page row.
+    pub ascending: bool,
     /// Only items with `version > read_below_version`.
     pub unread_only: bool,
     /// Only items needing the user.
@@ -893,12 +900,23 @@ impl Store {
                 sql.push_str(" AND i.attention = 1");
             }
             if let Some(before) = &query.before {
-                sql.push_str(" AND (i.occurred_at, i.instance, i.native_id) < (?, ?, ?)");
+                // `before` is a keyset position, not a direction: rows
+                // strictly after this triple in the requested order, so
+                // the comparison flips with `ascending`.
+                sql.push_str(if query.ascending {
+                    " AND (i.occurred_at, i.instance, i.native_id) > (?, ?, ?)"
+                } else {
+                    " AND (i.occurred_at, i.instance, i.native_id) < (?, ?, ?)"
+                });
                 params.push(Box::new(before.occurred_at.clone()));
                 params.push(Box::new(before.instance.clone()));
                 params.push(Box::new(before.native_id.clone()));
             }
-            sql.push_str(" ORDER BY i.occurred_at DESC, i.instance DESC, i.native_id DESC LIMIT ?");
+            sql.push_str(if query.ascending {
+                " ORDER BY i.occurred_at ASC, i.instance ASC, i.native_id ASC LIMIT ?"
+            } else {
+                " ORDER BY i.occurred_at DESC, i.instance DESC, i.native_id DESC LIMIT ?"
+            });
             params.push(Box::new(query.limit.clamp(1, MAX_BATCH_ITEMS as u32)));
 
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -961,40 +979,90 @@ impl Store {
     /// it is NOT NULL, ordered by latest activity first. Unread/attention
     /// counts match `counts()` semantics: dismissed items are excluded
     /// from both counts (a conversation whose items are all dismissed
-    /// therefore drops out entirely). `label` is any non-NULL
-    /// `context_label` in the group, falling back to the conversation id.
-    /// Without a `source`, `enabled` is the same allowlist contract as
-    /// [`Store::page`]: `None` = all, `Some([])` = nothing, `Some(list)`
-    /// = those instances only.
+    /// therefore drops out entirely). `label` is the `context_label`
+    /// of the conversation's most recent item — the label a renamed
+    /// conversation carries NOW, not a lexicographic max over history —
+    /// falling back to the conversation id when the newest rows carry
+    /// no label. Ties at the latest timestamp break deterministically
+    /// on `native_id` (then `instance`), so the pick is stable.
+    ///
+    /// `enabled` is the unified-view allowlist, same tri-state
+    /// contract as [`Store::page`] / [`Store::counts`]: `None` = all
+    /// instances (back-compat), `Some(list)` = those instances only,
+    /// `Some([])` = nothing. The allowlist *composes* with `source`
+    /// (it is applied in addition to the `source` restriction), so a
+    /// disabled source's conversations can never leak into the rail:
+    /// with `source = None` only allowlisted instances roll up, and
+    /// with `source = Some(x)` the result is empty unless `x` is
+    /// itself allowlisted. Callers pass `Some(enabled_instances)`,
+    /// mirroring `page_query`.
+    ///
+    /// Grouping is by `conversation_id` alone, and conversation ids
+    /// are per instance (two workspaces can share a channel id).
+    /// Callers must therefore pass `Some(source)`: with `source =
+    /// None` the same id from two instances would merge into one
+    /// roll-up, and selecting it would mix both instances' items.
+    /// The app honours this by showing no channel roll-ups at all in
+    /// the unified ("All sources") view. If a future caller needs an
+    /// all-instances roll-up, group by `(instance, conversation_id)`
+    /// and surface the instance.
     pub fn conversations(
         &self,
         source: Option<&str>,
         enabled: &Option<Vec<String>>,
     ) -> Result<Vec<ConversationSummary>> {
         self.with_read(|conn| {
-            let mut sql = String::from(
-                "SELECT i.conversation_id,
-                        MAX(i.context_label) AS label,
-                        COUNT(*) AS total,
-                        SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
-                        COALESCE(SUM(i.attention), 0) AS attention,
-                        MAX(i.occurred_at) AS latest_ts
-                 FROM items i
-                 LEFT JOIN triage t
-                        ON t.instance = i.instance AND t.native_id = i.native_id
-                 WHERE i.conversation_id IS NOT NULL
-                   AND t.dismissed_at IS NULL",
-            );
+            // One grouped query for the aggregates, plus a correlated
+            // scalar subquery for the LATEST row's label: the newest
+            // non-dismissed row in the group (occurred_at DESC, then
+            // native_id DESC, instance DESC — the same deterministic
+            // tie-break the comment above promises). The subquery
+            // re-applies the dismissed/source/allowlist filters so the
+            // label pool matches the counts pool exactly.
+            let mut sql = "SELECT i.conversation_id,
+                              (SELECT l.context_label
+                                 FROM items l
+                                 LEFT JOIN triage lt
+                                        ON lt.instance = l.instance
+                                       AND lt.native_id = l.native_id
+                                WHERE l.conversation_id = i.conversation_id
+                                  AND lt.dismissed_at IS NULL
+                                  AND l.instance = COALESCE(?1, l.instance)"
+                .to_owned();
             let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-            if let Some(source) = source {
-                sql.push_str(" AND i.instance = ?");
-                params.push(Box::new(source.to_owned()));
-            } else {
-                push_instance_filter(&mut sql, &mut params, "i.instance", enabled);
+            params.push(Box::new(source.map(str::to_owned)));
+            // Allowlist inside the label subquery too (`l.instance`),
+            // so the label pool matches the counts pool exactly in
+            // every mode (unified-composed and single-source).
+            {
+                let mut sub = String::new();
+                let mut sub_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+                push_instance_filter(&mut sub, &mut sub_params, "l.instance", enabled);
+                sql.push_str(&sub);
+                params.extend(sub_params);
             }
             sql.push_str(
+                "ORDER BY l.occurred_at DESC, l.native_id DESC,
+                                         l.instance DESC
+                                LIMIT 1) AS label,
+                              COUNT(*) AS total,
+                              SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
+                              COALESCE(SUM(i.attention), 0) AS attention,
+                              MAX(i.occurred_at) AS latest_ts
+                       FROM items i
+                       LEFT JOIN triage t
+                              ON t.instance = i.instance AND t.native_id = i.native_id
+                       WHERE i.conversation_id IS NOT NULL
+                         AND t.dismissed_at IS NULL
+                         AND i.instance = COALESCE(?1, i.instance)",
+            );
+            // Outer allowlist composes with `source`: the grouped
+            // rows are the visible pool, so a non-allowlisted
+            // instance is excluded even when `source` names it.
+            push_instance_filter(&mut sql, &mut params, "i.instance", enabled);
+            sql.push_str(
                 " GROUP BY i.conversation_id
-                  ORDER BY latest_ts DESC, i.conversation_id ASC",
+                       ORDER BY latest_ts DESC, i.conversation_id ASC",
             );
             let mut stmt = conn.prepare(&sql)?;
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -2657,13 +2725,153 @@ mod tests {
             .conversations(None, &Some(Vec::new()))
             .unwrap()
             .is_empty());
+        // The allowlist composes with an explicit source too: a
+        // non-allowlisted instance never resurrects even when named.
+        assert!(store
+            .conversations(Some("gl"), &Some(Vec::new()))
+            .unwrap()
+            .is_empty());
         assert_eq!(
             store
-                .conversations(Some("gl"), &Some(Vec::new()))
+                .conversations(Some("gl"), &None)
                 .unwrap()
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn conversations_label_is_latest_rows_label_not_lexicographic_max() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        let at = |mins: i64| base + chrono::Duration::minutes(mins);
+
+        // Renamed channel: the NEWEST row carries "#eng-new", an older
+        // row carries the lexicographically GREATER stale "#zzz-old"
+        // (MAX(context_label) would wrongly pick it), and the oldest
+        // carries the pre-rename "#eng-old".
+        let mut oldest = item("slack", "C1:m1", "t");
+        oldest.conversation_id = Some("C1".into());
+        oldest.context_label = Some("#eng-old".into());
+        oldest.occurred_at = at(0);
+        write(&store, &oldest, 1);
+
+        let mut stale_max = item("slack", "C1:m2", "t");
+        stale_max.conversation_id = Some("C1".into());
+        stale_max.context_label = Some("#zzz-old".into());
+        stale_max.occurred_at = at(10);
+        write(&store, &stale_max, 1);
+
+        let mut newest = item("slack", "C1:m3", "t");
+        newest.conversation_id = Some("C1".into());
+        newest.context_label = Some("#eng-new".into());
+        newest.occurred_at = at(20);
+        write(&store, &newest, 1);
+
+        // Tie-break: two rows at the SAME newest timestamp; the larger
+        // native_id's label wins deterministically. (native_id
+        // "C1:m3" > "C1:m2b", so "#eng-new" still wins here.)
+        let mut tie = item("slack", "C1:m2b", "t");
+        tie.conversation_id = Some("C1".into());
+        tie.context_label = Some("#tie-loser".into());
+        tie.occurred_at = at(20);
+        write(&store, &tie, 1);
+
+        // No label anywhere (newest row labelless): id fallback.
+        let mut bare = item("slack", "D1:m1", "t");
+        bare.conversation_id = Some("D1".into());
+        bare.occurred_at = at(30);
+        write(&store, &bare, 1);
+
+        let convs = store
+            .conversations(Some("slack"), &None)
+            .expect("conversations");
+        let c1 = convs.iter().find(|c| c.conversation_id == "C1").unwrap();
+        assert_eq!(
+            c1.label, "#eng-new",
+            "latest row's label wins (not MAX(), not the tie loser)"
+        );
+        let d1 = convs.iter().find(|c| c.conversation_id == "D1").unwrap();
+        assert_eq!(d1.label, "D1", "labelless conversation falls back to id");
+    }
+
+    #[test]
+    fn conversations_enabled_allowlist_composes_with_source() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        let at = |mins: i64| base + chrono::Duration::minutes(mins);
+
+        // One enabled-instance conversation (slack) and one from a
+        // "disabled" instance (demo) — the regression case: the app's
+        // unified view (source = None) must not leak demo's channels
+        // into the rail.
+        let mut on = item("slack", "C-on:m1", "t");
+        on.conversation_id = Some("C-on".into());
+        on.context_label = Some("#on".into());
+        on.occurred_at = at(10);
+        write(&store, &on, 1);
+
+        let mut off = item("demo", "C-off:m1", "t");
+        off.conversation_id = Some("C-off".into());
+        off.context_label = Some("#off".into());
+        off.occurred_at = at(20);
+        write(&store, &off, 1);
+
+        let slack_only_list = Some(vec!["slack".to_owned()]);
+
+        // Tri-state: None = all (back-compat), Some(list) = those only,
+        // Some([]) = nothing.
+        let all = store.conversations(None, &None).expect("all");
+        assert_eq!(
+            all.iter()
+                .map(|c| c.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C-off", "C-on"],
+            "None allowlist keeps every instance (latest first)"
+        );
+
+        let filtered = store
+            .conversations(None, &slack_only_list)
+            .expect("filtered");
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|c| c.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C-on"],
+            "allowlist hides the disabled instance's conversation"
+        );
+
+        assert!(
+            store
+                .conversations(None, &Some(vec![]))
+                .expect("empty allowlist")
+                .is_empty(),
+            "Some([]) (every source disabled) shows nothing"
+        );
+
+        // Composition: an explicit source must not resurrect a
+        // non-allowlisted instance, and an allowlisted source keeps
+        // working when named explicitly.
+        assert!(
+            store
+                .conversations(Some("demo"), &slack_only_list)
+                .expect("composed empty")
+                .is_empty(),
+            "explicit disabled source + allowlist excluding it = empty"
+        );
+        let demo_all = store
+            .conversations(Some("demo"), &None)
+            .expect("demo unfiltered");
+        assert_eq!(demo_all.len(), 1);
+        assert_eq!(demo_all[0].conversation_id, "C-off");
+
+        let slack_named = store
+            .conversations(Some("slack"), &slack_only_list)
+            .expect("slack named + allowlisted");
+        assert_eq!(slack_named.len(), 1);
+        assert_eq!(slack_named[0].conversation_id, "C-on");
+        assert_eq!(slack_named[0].label, "#on");
     }
 
     #[test]
