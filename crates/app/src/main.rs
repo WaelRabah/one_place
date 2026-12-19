@@ -27,7 +27,7 @@ use one_place_core::app_service::{AppService, HostEvent};
 use one_place_core::config::{Config, SourceConfig};
 use one_place_core::store::{Counts, ItemRow, PageQuery, Store};
 use one_place_core::supervisor::Supervisor;
-use one_place_sdk::{EventKind, SyncState};
+use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
 
 use theme::Tokens;
 
@@ -37,6 +37,10 @@ const DETAIL_WIDTH: f32 = 320.0;
 const PAGE_SIZE: u32 = 100;
 
 const PALETTE_INPUT_ID: &str = "palette-input";
+const AUTH_INPUT_ID: &str = "auth-input";
+
+/// Plugins the Add-source form can create (registry ids).
+const KNOWN_PLUGINS: &[&str] = &["github", "gitlab", "slack", "graph-mail", "mock"];
 
 fn main() -> iced::Result {
     iced::application(boot, update, view)
@@ -97,6 +101,19 @@ enum Message {
     TogglePalette,
     PaletteInput(String),
     PaletteExecute,
+    // Settings (step 16).
+    ToggleSettings,
+    SettingsToggleSource(String),
+    SettingsRemoveSource(String),
+    SettingsPickPlugin(String),
+    SettingsInstanceInput(String),
+    SettingsOptionsInput(String),
+    SettingsAddSource,
+    SettingsApplied,
+    // The auth modal answering plugin login prompts (step 16).
+    AuthInput(String),
+    AuthSubmit,
+    AuthDismiss,
 }
 
 /// One selectable command in the ⌘K palette.
@@ -114,6 +131,25 @@ enum CommandAction {
     MarkAllRead,
     ToggleTheme,
     ToggleMotion,
+    ToggleSettings,
+}
+
+/// One pending plugin login flow, shown as a modal.
+struct PendingAuth {
+    instance: String,
+    prompt: AuthPrompt,
+    /// Paste-secret input buffer.
+    input: String,
+}
+
+/// The Add-source form in settings.
+#[derive(Debug, Clone, Default)]
+struct AddSourceForm {
+    /// Selected plugin id (empty until a chip is picked).
+    plugin: String,
+    instance: String,
+    /// `key=value` pairs, comma separated.
+    options: String,
 }
 
 struct App {
@@ -144,6 +180,13 @@ struct App {
     palette_open: bool,
     palette_input: String,
     palette_selected: usize,
+
+    /// Settings route (step 16).
+    settings_open: bool,
+    settings_form: AddSourceForm,
+
+    /// A plugin login prompt awaiting the user's answer.
+    pending_auth: Option<PendingAuth>,
 
     /// Last query error surfaced in the status bar, if any.
     error: Option<String>,
@@ -217,6 +260,9 @@ impl App {
             palette_open: false,
             palette_input: String::new(),
             palette_selected: 0,
+            settings_open: false,
+            settings_form: AddSourceForm::default(),
+            pending_auth: None,
             error: None,
         };
         app_ui.reload();
@@ -306,6 +352,60 @@ impl App {
     /// Keep ui toggles consistent if the config was changed out-of-band.
     fn sync_config_toggle_state(&mut self) {}
 
+    /// Persist the whole config (settings edits), then hand it to the
+    /// supervisor: instances start/stop per the new state, no app
+    /// restart, no data loss. Returns the task so `update` can chain.
+    fn apply_config_changes(&mut self) -> Task<Message> {
+        let config = self.config.clone();
+        let path = match one_place_core::config::Config::default_path() {
+            Ok(path) => path,
+            Err(e) => {
+                tracing::warn!(error = %e, "no config path");
+                return Task::none();
+            }
+        };
+        if let Err(e) = config.save_to(&path) {
+            self.error = Some(format!("could not save config: {e}"));
+            return Task::none();
+        }
+        self.config = config.clone();
+        let supervisor = Arc::clone(&self.supervisor);
+        Task::perform(
+            async move {
+                supervisor.apply_config(&config).await;
+            },
+            |_| Message::SettingsApplied,
+        )
+    }
+
+    /// The Add-source form, parsed. `Err` carries a user-facing reason.
+    fn parse_add_source(&self) -> Result<(String, SourceConfig), String> {
+        let form = &self.settings_form;
+        if form.plugin.is_empty() {
+            return Err("pick a plugin first".into());
+        }
+        let name = form.instance.trim();
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("instance name must be letters, digits, `_` or `-`".into());
+        }
+        if self.config.sources.contains_key(name) {
+            return Err(format!("an instance named {name:?} already exists"));
+        }
+        Ok((
+            name.to_owned(),
+            SourceConfig {
+                plugin: form.plugin.clone(),
+                enabled: true,
+                options: parse_options_fields(&form.options)?,
+            },
+        ))
+    }
+
     fn set_source(&mut self, source: Option<String>) {
         self.source = source;
         self.selected = 0;
@@ -382,6 +482,10 @@ impl App {
             Command {
                 label: "Mark everything read".into(),
                 action: CommandAction::MarkAllRead,
+            },
+            Command {
+                label: "Open settings".into(),
+                action: CommandAction::ToggleSettings,
             },
             Command {
                 label: if self.dark {
@@ -524,6 +628,16 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                     state.health = health;
                 }
             }
+            if let HostEvent::Auth { instance, prompt } = event {
+                // One prompt at a time per app; the modal answers it.
+                if state.pending_auth.is_none() {
+                    state.pending_auth = Some(PendingAuth {
+                        instance,
+                        prompt,
+                        input: String::new(),
+                    });
+                }
+            }
         }
         Message::Tick => {}
         Message::ToggleTheme => {
@@ -599,6 +713,76 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 return update(state, action.into_message());
             }
         }
+        // --- Settings (step 16). -------------------------------------
+        Message::ToggleSettings => {
+            state.settings_open = !state.settings_open;
+        }
+        Message::SettingsToggleSource(instance) => {
+            if let Some(source) = state.config.sources.get_mut(&instance) {
+                source.enabled = !source.enabled;
+            }
+            return state.apply_config_changes();
+        }
+        Message::SettingsRemoveSource(instance) => {
+            state.config.sources.remove(&instance);
+            if state.source.as_deref() == Some(instance.as_str()) {
+                state.source = None;
+            }
+            return state.apply_config_changes();
+        }
+        Message::SettingsPickPlugin(plugin) => {
+            state.settings_form.plugin = plugin;
+        }
+        Message::SettingsInstanceInput(value) => {
+            state.settings_form.instance = value;
+        }
+        Message::SettingsOptionsInput(value) => {
+            state.settings_form.options = value;
+        }
+        Message::SettingsAddSource => match state.parse_add_source() {
+            Ok((name, source_config)) => {
+                state.config.sources.insert(name, source_config);
+                state.settings_form = AddSourceForm::default();
+                return state.apply_config_changes();
+            }
+            Err(reason) => {
+                state.error = Some(reason);
+            }
+        },
+        Message::SettingsApplied => {
+            state.reload();
+        }
+        // --- Auth modal (step 16). -----------------------------------
+        Message::AuthInput(value) => {
+            if let Some(pending) = state.pending_auth.as_mut() {
+                pending.input = value;
+            }
+        }
+        Message::AuthSubmit => {
+            let answer = state
+                .pending_auth
+                .as_ref()
+                .map(|pending| pending.input.clone());
+            if let (Some(pending), Some(secret)) = (state.pending_auth.take(), answer) {
+                if secret.is_empty() {
+                    state.pending_auth = Some(pending);
+                    state.error = Some("paste the secret first".into());
+                    return Task::none();
+                }
+                let supervisor = Arc::clone(&state.supervisor);
+                return Task::perform(
+                    async move {
+                        supervisor
+                            .answer_auth(&pending.instance, AuthAnswer::Secret(secret))
+                            .await;
+                    },
+                    |_| Message::SettingsApplied,
+                );
+            }
+        }
+        Message::AuthDismiss => {
+            state.pending_auth = None;
+        }
         Message::Key { key, command } => {
             // The palette captures plain typing; everything else is global.
             if state.palette_open {
@@ -629,6 +813,9 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 }
                 Key::Character(ref ch) if command && ch.as_str() == "r" => {
                     return update(state, Message::Refresh);
+                }
+                Key::Character(ref ch) if command && ch.as_str() == "," => {
+                    return update(state, Message::ToggleSettings);
                 }
                 Key::Character(ref ch) => match ch.as_str() {
                     "r" => return update(state, Message::Refresh),
@@ -669,6 +856,7 @@ impl CommandAction {
             Self::MarkAllRead => Message::MarkAllRead,
             Self::ToggleTheme => Message::ToggleTheme,
             Self::ToggleMotion => Message::ToggleReducedMotion,
+            Self::ToggleSettings => Message::ToggleSettings,
         }
     }
 }
@@ -709,14 +897,18 @@ impl App {
 fn view(state: &App) -> Element<'_, Message> {
     let tokens = Tokens::for_theme(&current_theme(state));
 
-    let body = column![
-        header(state, tokens),
-        main_row(state, tokens),
-        status_bar(state, tokens),
-    ]
-    .spacing(0)
-    .width(Length::Fill)
-    .height(Length::Fill);
+    // Settings is a route, not an overlay: the rail stays for
+    // orientation, the inbox pane swaps for the settings pane.
+    let middle = if state.settings_open {
+        settings_pane(state, tokens)
+    } else {
+        main_row(state, tokens)
+    };
+
+    let body = column![header(state, tokens), middle, status_bar(state, tokens),]
+        .spacing(0)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     let base = container(body)
         .width(Length::Fill)
@@ -729,9 +921,340 @@ fn view(state: &App) -> Element<'_, Message> {
 
     if state.palette_open {
         stack![base, palette_overlay(state, tokens)].into()
+    } else if state.pending_auth.is_some() {
+        stack![base, auth_modal(state, tokens)].into()
     } else {
         base.into()
     }
+}
+
+/// The settings pane: sources with toggles/removal, the Add-source
+/// form, and where the config and secrets live.
+fn settings_pane<'a>(state: &'a App, t: Tokens) -> Element<'a, Message> {
+    let head = row![
+        text("Settings").size(15).font(Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::DEFAULT
+        }),
+        text("⌘, to close · changes apply live — no restart")
+            .size(12)
+            .color(t.faint),
+        space::horizontal(),
+        button(text("Close ⎋").size(12))
+            .on_press(Message::ToggleSettings)
+            .padding([6, 10]),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    // One row per configured source.
+    let mut source_rows: Vec<Element<'a, Message>> = Vec::new();
+    for (instance, source) in &state.config.sources {
+        let health = state
+            .health
+            .iter()
+            .find(|(i, _, _)| i == instance)
+            .map(|(_, _, s)| *s)
+            .unwrap_or(SyncState::Disabled);
+        let (state_label, state_color) = match health {
+            SyncState::Healthy => ("connected".to_owned(), t.ok),
+            SyncState::Syncing => ("syncing".to_owned(), t.warn),
+            SyncState::Backoff => ("retrying".to_owned(), t.warn),
+            SyncState::NeedsAuth => ("needs login".to_owned(), t.accent),
+            SyncState::Disabled => ("off".to_owned(), t.faint),
+        };
+
+        let toggle_label = if source.enabled { "On" } else { "Off" };
+        let row_el = row![
+            column![
+                text(instance.clone()).size(13).font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                }),
+                text(format!("plugin: {}", source.plugin))
+                    .size(11)
+                    .color(t.faint),
+            ]
+            .spacing(1),
+            text(state_label).size(11.5).color(state_color),
+            space::horizontal(),
+            button(text(toggle_label).size(12))
+                .on_press(Message::SettingsToggleSource(instance.clone()))
+                .padding([5, 12])
+                .style(move |_theme: &Theme, _status| button::Style {
+                    background: None,
+                    border: iced::Border {
+                        color: if source.enabled { t.ok } else { t.faint },
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    text_color: if source.enabled { t.ok } else { t.faint },
+                    ..Default::default()
+                }),
+            button(text("Remove").size(12))
+                .on_press(Message::SettingsRemoveSource(instance.clone()))
+                .padding([5, 12])
+                .style(move |_theme: &Theme, _status| button::Style {
+                    background: None,
+                    border: iced::Border {
+                        color: t.danger,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    text_color: t.danger,
+                    ..Default::default()
+                }),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 8.0,
+            right: 10.0,
+            bottom: 8.0,
+            left: 10.0,
+        });
+        source_rows.push(container(row_el).into());
+    }
+
+    let sources_card = container(
+        column!(
+            micro_label("Sources", t),
+            if source_rows.is_empty() {
+                column![text("No sources yet — add one below.")
+                    .size(12.5)
+                    .color(t.faint)]
+            } else {
+                column(source_rows)
+            }
+        )
+        .spacing(4),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(iced::Background::Color(t.card)),
+        border: iced::Border {
+            color: t.line,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    });
+
+    // Plugin chips.
+    let chips: Vec<Element<'a, Message>> = KNOWN_PLUGINS
+        .iter()
+        .map(|plugin| {
+            let selected = state.settings_form.plugin == *plugin;
+            button(text(*plugin).size(12))
+                .on_press(Message::SettingsPickPlugin((*plugin).to_owned()))
+                .padding([5, 12])
+                .style(move |_theme: &Theme, _status| button::Style {
+                    background: if selected {
+                        Some(iced::Background::Color(t.selected))
+                    } else {
+                        None
+                    },
+                    border: iced::Border {
+                        color: if selected { t.ink } else { t.line },
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    text_color: if selected { t.ink } else { t.dim },
+                    ..Default::default()
+                })
+                .into()
+        })
+        .collect();
+
+    let form = column![
+        micro_label("Add a source", t),
+        row(chips).spacing(6),
+        text_input(
+            "Instance name (e.g. github-work)",
+            &state.settings_form.instance
+        )
+        .on_input(Message::SettingsInstanceInput)
+        .size(13)
+        .padding([8, 10]),
+        text_input(
+            "Options, comma-separated (base_url=…, tenant_id=…, client_id=…, socket_mode=true)",
+            &state.settings_form.options
+        )
+        .on_input(Message::SettingsOptionsInput)
+        .size(13)
+        .padding([8, 10]),
+        button(text("Add source").size(13).font(Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::DEFAULT
+        }))
+        .on_press(Message::SettingsAddSource)
+        .padding([8, 16])
+        .style(move |_theme: &Theme, _status| button::Style {
+            background: Some(iced::Background::Color(t.ink)),
+            border: iced::Border {
+                radius: 9.0.into(),
+                ..Default::default()
+            },
+            text_color: t.panel,
+            ..Default::default()
+        }),
+        column![
+            text(format!(
+                "Config file: {}",
+                one_place_core::config::Config::default_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "unavailable".into())
+            ))
+            .size(11)
+            .color(t.faint),
+            text("Tokens live in the OS keychain, never in the config file.")
+                .size(11)
+                .color(t.faint),
+        ]
+        .spacing(2),
+    ]
+    .spacing(8);
+
+    let form_card = container(form)
+        .padding(14)
+        .width(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(t.card)),
+            border: iced::Border {
+                color: t.line,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let body = column![head, sources_card, form_card,]
+        .spacing(12)
+        .padding(Padding {
+            top: 16.0,
+            right: 16.0,
+            bottom: 16.0,
+            left: 16.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    container(scrollable(body))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(t.panel)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// The auth modal: answers one plugin login prompt. Paste-secret,
+/// device-code, and browser flows all surface here.
+fn auth_modal<'a>(state: &'a App, t: Tokens) -> Element<'a, Message> {
+    let Some(pending) = &state.pending_auth else {
+        return space::horizontal().into();
+    };
+
+    let title = column![
+        micro_label(format!("{} · login", pending.instance), t),
+        text("Connect this source").size(15).font(Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::DEFAULT
+        }),
+    ]
+    .spacing(2);
+
+    let body: Element<'a, Message> = match &pending.prompt {
+        AuthPrompt::PasteSecret { label, secret_key } => {
+            let _ = secret_key; // stored by the answer path
+            column![
+                text(label.clone()).size(13).color(t.dim),
+                text_input("Paste the token…", &pending.input)
+                    .id(iced::widget::Id::new(AUTH_INPUT_ID))
+                    .on_input(Message::AuthInput)
+                    .on_submit(Message::AuthSubmit)
+                    .size(13)
+                    .padding([9, 11]),
+                row![
+                    button(text("Save").size(13).font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    }))
+                    .on_press(Message::AuthSubmit)
+                    .padding([8, 16]),
+                    button(text("Cancel").size(12))
+                        .on_press(Message::AuthDismiss)
+                        .padding([8, 12]),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into()
+        }
+        AuthPrompt::DeviceCode { code, url } => column![
+            text("Enter this code at the login page:")
+                .size(13)
+                .color(t.dim),
+            text(code.clone()).size(24).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            button(text("Open login page ↗").size(13))
+                .on_press(Message::OpenUrl(url.clone()))
+                .padding([8, 14]),
+            text("This window waits until the login completes.")
+                .size(11)
+                .color(t.faint),
+            button(text("Close").size(12))
+                .on_press(Message::AuthDismiss)
+                .padding([6, 10]),
+        ]
+        .spacing(10)
+        .into(),
+        AuthPrompt::AuthorizeUrl { url } => column![
+            text("Your browser opened for sign-in.")
+                .size(13)
+                .color(t.dim),
+            text("Waiting for the redirect to land…")
+                .size(12)
+                .color(t.faint),
+            button(text("Open browser again ↗").size(13))
+                .on_press(Message::OpenUrl(url.clone()))
+                .padding([8, 14]),
+            button(text("Close").size(12))
+                .on_press(Message::AuthDismiss)
+                .padding([6, 10]),
+        ]
+        .spacing(10)
+        .into(),
+    };
+
+    let card = container(column![title, body].spacing(12))
+        .padding(18)
+        .width(Length::Fixed(420.0))
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(t.panel)),
+            border: iced::Border {
+                color: t.line,
+                width: 1.0,
+                radius: 14.0.into(),
+            },
+            ..Default::default()
+        });
+
+    container(container(card).padding(Padding {
+        top: 96.0,
+        ..Default::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(iced::Background::Color(Color { a: 0.28, ..t.ink })),
+        ..Default::default()
+    })
+    .into()
 }
 
 fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
@@ -1578,6 +2101,38 @@ fn status_bar(state: &App, t: Tokens) -> Element<'_, Message> {
 // Small helpers
 // ---------------------------------------------------------------------------
 
+/// Parse the Add-source options field (`key=value, key=value`) into a
+/// plugin options table. Booleans and integers parse as their TOML
+/// types; everything else stays a string.
+fn parse_options_fields(raw: &str) -> Result<toml::Table, String> {
+    let mut options = toml::Table::new();
+    for pair in raw.split(',') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(format!("options must be `key=value` pairs, got {pair:?}"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("empty option key".into());
+        }
+        let value = value.trim();
+        let parsed = if value == "true" {
+            toml::Value::Boolean(true)
+        } else if value == "false" {
+            toml::Value::Boolean(false)
+        } else if let Ok(number) = value.parse::<i64>() {
+            toml::Value::Integer(number)
+        } else {
+            toml::Value::String(value.to_owned())
+        };
+        options.insert(key.to_owned(), parsed);
+    }
+    Ok(options)
+}
+
 fn snippet_of(item: &ItemRow) -> String {
     let body = &item.body_md;
     let first_line = body.lines().next().unwrap_or("");
@@ -1606,5 +2161,38 @@ fn humanize_age(when: &chrono::DateTime<chrono::Utc>) -> String {
         } else {
             format!("{}d", hours / 24)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_options_fields;
+
+    #[test]
+    fn options_fields_parse_types_and_skip_empties() {
+        let table = parse_options_fields(
+            "base_url=https://gitlab.example.com, socket_mode=true, poll_secs=45, , x=1",
+        )
+        .unwrap();
+        assert_eq!(
+            table.get("base_url").and_then(|v| v.as_str()),
+            Some("https://gitlab.example.com")
+        );
+        assert_eq!(
+            table.get("socket_mode").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            table.get("poll_secs").and_then(|v| v.as_integer()),
+            Some(45)
+        );
+        assert_eq!(table.len(), 4, "the empty pair is skipped");
+    }
+
+    #[test]
+    fn options_fields_reject_garbage() {
+        assert!(parse_options_fields("nope").is_err());
+        assert!(parse_options_fields("=x").is_err());
+        assert!(parse_options_fields("").unwrap().is_empty());
     }
 }
