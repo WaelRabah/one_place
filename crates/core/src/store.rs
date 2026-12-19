@@ -614,6 +614,10 @@ impl Store {
 #[derive(Debug, Clone, Default)]
 pub struct PageQuery {
     pub instance: Option<String>,
+    /// When non-empty and no single `instance` is selected, only items
+    /// from these instances are returned (disabled sources vanish from
+    /// the unified view without deleting their history). Empty = all.
+    pub enabled_instances: Vec<String>,
     pub kind: Option<EventKind>,
     /// Only items with `version > read_below_version`.
     pub unread_only: bool,
@@ -670,6 +674,17 @@ impl Store {
             if let Some(instance) = &query.instance {
                 sql.push_str(" AND i.instance = ?");
                 params.push(Box::new(instance.clone()));
+            } else if !query.enabled_instances.is_empty() {
+                let placeholders = query
+                    .enabled_instances
+                    .iter()
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                sql.push_str(&format!(" AND i.instance IN ({placeholders})"));
+                for instance in &query.enabled_instances {
+                    params.push(Box::new(instance.clone()));
+                }
             }
             if query.unread_only {
                 sql.push_str(" AND i.version > COALESCE(t.read_below_version, 0)");
@@ -1202,6 +1217,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["b", "x", "a"]
         );
+    }
+
+    #[test]
+    fn enabled_instances_filter_hides_disabled_history() {
+        let (_dir, store) = store();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let base = base.with_timezone(&chrono::Utc);
+        let mut on = item("slack-acme", "1", "on");
+        on.occurred_at = base;
+        write(&store, &on, 1);
+        let mut off = item("demo", "2", "off");
+        off.occurred_at = base + chrono::Duration::minutes(1);
+        write(&store, &off, 1);
+
+        // Unified view with only the enabled instance: history hidden.
+        let page = store
+            .page(&PageQuery {
+                enabled_instances: vec!["slack-acme".to_owned()],
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].instance, "slack-acme");
+
+        // Explicitly selecting the disabled instance still finds its
+        // history (filter only applies to the unified view).
+        let page = store
+            .page(&PageQuery {
+                instance: Some("demo".to_owned()),
+                enabled_instances: vec!["slack-acme".to_owned()],
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].instance, "demo");
     }
 
     #[test]

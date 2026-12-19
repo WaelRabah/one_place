@@ -299,6 +299,7 @@ impl App {
     fn page_query(&self) -> PageQuery {
         PageQuery {
             instance: self.source.clone(),
+            enabled_instances: self.enabled_instance_names(),
             kind: self.kind_filter,
             unread_only: self.unread_only,
             attention_only: false,
@@ -306,6 +307,17 @@ impl App {
             before: None,
             limit: PAGE_SIZE,
         }
+    }
+
+    /// Instances currently enabled in config. Disabled sources keep
+    /// their stored history but vanish from views and navigation.
+    fn enabled_instance_names(&self) -> Vec<String> {
+        self.config
+            .sources
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Re-query everything the UI shows. Cheap, indexed, and the single
@@ -338,6 +350,11 @@ impl App {
         if self.searching && !self.search_input.trim().is_empty() {
             match self.app.search(self.search_input.trim(), 200) {
                 Ok(rows) => {
+                    let enabled = self.enabled_instance_names();
+                    let rows: Vec<ItemRow> = rows
+                        .into_iter()
+                        .filter(|r| enabled.iter().any(|e| e == &r.instance))
+                        .collect();
                     if self.selected >= rows.len() {
                         self.selected = rows.len().saturating_sub(1);
                     }
