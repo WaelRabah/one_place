@@ -926,6 +926,34 @@ impl Store {
             Ok(())
         })
     }
+
+    /// Mark every non-dismissed item read (optionally restricted to one
+    /// instance). Returns how many items became read.
+    pub fn mark_read_all(&self, instance: Option<&str>) -> Result<u64> {
+        self.with_tx(|tx| {
+            let n = match instance {
+                Some(instance) => tx.execute(
+                    "INSERT INTO triage (instance, native_id, read_below_version)
+                     SELECT i.instance, i.native_id, i.version
+                     FROM items i
+                     WHERE i.instance = ?1
+                     ON CONFLICT (instance, native_id) DO UPDATE SET
+                       read_below_version = excluded.read_below_version",
+                    rusqlite::params![instance],
+                )?,
+                None => tx.execute(
+                    "INSERT INTO triage (instance, native_id, read_below_version)
+                     SELECT i.instance, i.native_id, i.version
+                     FROM items i
+                     WHERE TRUE
+                     ON CONFLICT (instance, native_id) DO UPDATE SET
+                       read_below_version = excluded.read_below_version",
+                    [],
+                )?,
+            };
+            Ok(n as u64)
+        })
+    }
 }
 
 #[cfg(test)]
