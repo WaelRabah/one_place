@@ -794,14 +794,41 @@ impl Store {
     /// it is NOT NULL, ordered by latest activity first. Unread/attention
     /// counts match `counts()` semantics: dismissed items are excluded
     /// from both counts (a conversation whose items are all dismissed
-    /// therefore drops out entirely). `label` is any non-NULL
-    /// `context_label` in the group, falling back to the conversation id.
+    /// therefore drops out entirely). `label` is the `context_label`
+    /// of the conversation's most recent item — the label a renamed
+    /// conversation carries NOW, not a lexicographic max over history —
+    /// falling back to the conversation id when the newest rows carry
+    /// no label. Ties at the latest timestamp break deterministically
+    /// on `native_id` (then `instance`), so the pick is stable.
+    ///
+    /// Grouping is by `conversation_id` alone: with `source = None`
+    /// the same id from two instances would merge. That is safe today
+    /// because the only caller (the app rail / palette) passes
+    /// `Some(active_source)`, and conversation ids are provider-scoped
+    /// (Slack channel ids exist in one workspace's id space). If a
+    /// future caller needs an all-instances roll-up, group by
+    /// `(instance, conversation_id)` and surface the instance.
     pub fn conversations(&self, source: Option<&str>) -> Result<Vec<ConversationSummary>> {
         self.with_read(|conn| {
-            // `i.instance = COALESCE(?1, i.instance)`: the same optional-
-            // filter idiom `counts()` uses, one prepared statement.
+            // One grouped query for the aggregates, plus a correlated
+            // scalar subquery for the LATEST row's label: the newest
+            // non-dismissed row in the group (occurred_at DESC, then
+            // native_id DESC, instance DESC — the same deterministic
+            // tie-break the comment above promises). The subquery
+            // re-applies the dismissed/source filters so the label
+            // pool matches the counts pool exactly.
             let sql = "SELECT i.conversation_id,
-                              MAX(i.context_label) AS label,
+                              (SELECT l.context_label
+                                 FROM items l
+                                 LEFT JOIN triage lt
+                                        ON lt.instance = l.instance
+                                       AND lt.native_id = l.native_id
+                                WHERE l.conversation_id = i.conversation_id
+                                  AND lt.dismissed_at IS NULL
+                                  AND l.instance = COALESCE(?1, l.instance)
+                                ORDER BY l.occurred_at DESC, l.native_id DESC,
+                                         l.instance DESC
+                                LIMIT 1) AS label,
                               COUNT(*) AS total,
                               SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
                               COALESCE(SUM(i.attention), 0) AS attention,
@@ -1848,6 +1875,59 @@ mod tests {
         assert_eq!(gl_only.len(), 1);
         assert_eq!(gl_only[0].conversation_id, "C-other");
         assert!(store.conversations(Some("nope")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn conversations_label_is_latest_rows_label_not_lexicographic_max() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        let at = |mins: i64| base + chrono::Duration::minutes(mins);
+
+        // Renamed channel: the NEWEST row carries "#eng-new", an older
+        // row carries the lexicographically GREATER stale "#zzz-old"
+        // (MAX(context_label) would wrongly pick it), and the oldest
+        // carries the pre-rename "#eng-old".
+        let mut oldest = item("slack", "C1:m1", "t");
+        oldest.conversation_id = Some("C1".into());
+        oldest.context_label = Some("#eng-old".into());
+        oldest.occurred_at = at(0);
+        write(&store, &oldest, 1);
+
+        let mut stale_max = item("slack", "C1:m2", "t");
+        stale_max.conversation_id = Some("C1".into());
+        stale_max.context_label = Some("#zzz-old".into());
+        stale_max.occurred_at = at(10);
+        write(&store, &stale_max, 1);
+
+        let mut newest = item("slack", "C1:m3", "t");
+        newest.conversation_id = Some("C1".into());
+        newest.context_label = Some("#eng-new".into());
+        newest.occurred_at = at(20);
+        write(&store, &newest, 1);
+
+        // Tie-break: two rows at the SAME newest timestamp; the larger
+        // native_id's label wins deterministically. (native_id
+        // "C1:m3" > "C1:m2b", so "#eng-new" still wins here.)
+        let mut tie = item("slack", "C1:m2b", "t");
+        tie.conversation_id = Some("C1".into());
+        tie.context_label = Some("#tie-loser".into());
+        tie.occurred_at = at(20);
+        write(&store, &tie, 1);
+
+        // No label anywhere (newest row labelless): id fallback.
+        let mut bare = item("slack", "D1:m1", "t");
+        bare.conversation_id = Some("D1".into());
+        bare.occurred_at = at(30);
+        write(&store, &bare, 1);
+
+        let convs = store.conversations(Some("slack")).expect("conversations");
+        let c1 = convs.iter().find(|c| c.conversation_id == "C1").unwrap();
+        assert_eq!(
+            c1.label, "#eng-new",
+            "latest row's label wins (not MAX(), not the tie loser)"
+        );
+        let d1 = convs.iter().find(|c| c.conversation_id == "D1").unwrap();
+        assert_eq!(d1.label, "D1", "labelless conversation falls back to id");
     }
 
     #[test]
