@@ -166,7 +166,7 @@ impl SourcePlugin for SlackPlugin {
         // --- Initial or resumed sync. --------------------------------
         if cursor.get("channels").is_none() {
             let snapshot_id = new_snapshot_id();
-            backfill_snapshot(
+            let staged = backfill_snapshot(
                 &ctx,
                 &token,
                 &mut state,
@@ -176,6 +176,26 @@ impl SourcePlugin for SlackPlugin {
                 &out,
             )
             .await?;
+            if staged == 0 {
+                // All-empty (or all-truncated) backfill stages no
+                // snapshot members, so the ingestor's abandoned-snapshot
+                // guard ignores the SnapshotDone below and would never
+                // save the cursor — every restart would rerun the
+                // initial backfill. Commit the cursor mutations (users
+                // cache, channel watermarks, backfill_done flags) with
+                // an empty incremental batch instead (mirrors
+                // graph-mail's `snapshot_all_folders`); the SnapshotDone
+                // still follows, harmlessly skipped by reconcile.
+                let batch = SyncBatch::new(
+                    ctx.instance.clone(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(cursor.clone()),
+                )
+                .map_err(|e| PluginError::Config(e.to_string()))?;
+                out.send(PluginOutput::Batch(batch)).await.ok();
+            }
             out.send(PluginOutput::SnapshotDone {
                 instance: ctx.instance.clone(),
                 snapshot_id,
@@ -344,18 +364,19 @@ async fn backfill_snapshot(
     cursor: &mut Cursor,
     snapshot_id: &str,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
-) -> Result<(), PluginError> {
+) -> Result<usize, PluginError> {
     let channels = enumerate_channels(ctx, &options.base_url, token, options).await?;
     // Keep the channel cache warm for Socket Mode event mapping.
     state.channels = channels.iter().map(|c| (c.id.clone(), c.clone())).collect();
     let api_base = options.base_url.clone();
     let budget = options.history_limit();
+    let mut staged = 0usize;
 
     for channel in &channels {
         let fetched = fetch_channel_history(ctx, &api_base, token, &channel.id, None, budget).await;
         let messages = &fetched.messages;
 
-        emit_channel_page(ctx, state, channel, messages, snapshot_id, out).await?;
+        staged += emit_channel_page(ctx, state, channel, messages, snapshot_id, out).await?;
 
         // Per-channel completion, recorded explicitly in the cursor:
         // `SnapshotDone` below commits the whole cursor — watermarks
@@ -410,11 +431,12 @@ async fn backfill_snapshot(
                 .await
                 .unwrap_or_else(|_| empty_fetch())
                 .messages;
-                emit_channel_page(ctx, state, channel, &replies, snapshot_id, out).await?;
+                staged +=
+                    emit_channel_page(ctx, state, channel, &replies, snapshot_id, out).await?;
             }
         }
     }
-    Ok(())
+    Ok(staged)
 }
 
 /// Record one channel's backfill state in the cursor. `false` marks
@@ -731,9 +753,9 @@ async fn emit_channel_page(
     messages: &[RawMessage],
     snapshot_id: &str,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
-) -> Result<(), PluginError> {
+) -> Result<usize, PluginError> {
     if messages.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let items: Vec<Item> = messages
         .iter()
@@ -760,7 +782,7 @@ async fn emit_channel_page(
         .map_err(|e| PluginError::Config(e.to_string()))?;
         out.send(PluginOutput::Batch(batch)).await.ok();
     }
-    Ok(())
+    Ok(items.len())
 }
 
 /// One page of `conversations.history` / `conversations.replies`.

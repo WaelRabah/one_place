@@ -170,6 +170,18 @@ pub struct RawBlockElement {
     /// `rich_text_list` items / section children.
     #[serde(default)]
     pub elements: Vec<RawBlockElement>,
+    /// `user` element target (`rich_text_section` mentions).
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// `channel` element target (`rich_text_section` channel links).
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// `emoji` element name (without the colons).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `broadcast` element range (`here`/`channel`/`everyone`).
+    #[serde(default)]
+    pub range: Option<String>,
 }
 
 /// One element of a message's `reactions[]`.
@@ -335,9 +347,18 @@ pub fn map_message(
     team_url: &str,
     new_arrival: bool,
 ) -> Item {
-    let mention = message.text.contains(&format!("<@{own_user_id}>"))
+    // Mention detection spans the plain text AND the extracted block
+    // text (rich_text user/broadcast elements render to the same tokens
+    // there), and covers both the bare `<@U0>` form and the label form
+    // `<@U0|label>` the renderer resolves.
+    let block_text = extract_block_text(&message.blocks);
+    let mention = [format!("<@{own_user_id}>"), format!("<@{own_user_id}|")]
+        .iter()
+        .any(|token| message.text.contains(token.as_str()) || block_text.contains(token.as_str()))
         || message.text.contains("<!here")
-        || message.text.contains("<!channel");
+        || message.text.contains("<!channel")
+        || block_text.contains("<!here")
+        || block_text.contains("<!channel");
     let self_message = message.user.as_deref() == Some(own_user_id);
     let dm_like = is_dm_like(channel, message);
     let kind = if mention {
@@ -674,6 +695,32 @@ fn collect_block_text(block: &RawBlock, parts: &mut Vec<String>) {
 }
 
 fn collect_element_text(element: &RawBlockElement, parts: &mut Vec<String>) {
+    // Token-bearing rich_text elements: render to mrkdwn tokens so the
+    // downstream render_mrkdwn (and mention detection) see them exactly
+    // like inline text mentions.
+    match element.element_type.as_str() {
+        "user" => {
+            if let Some(id) = element.user_id.as_deref().filter(|id| !id.is_empty()) {
+                parts.push(format!("<@{id}>"));
+            }
+        }
+        "channel" => {
+            if let Some(id) = element.channel_id.as_deref().filter(|id| !id.is_empty()) {
+                parts.push(format!("<#{id}>"));
+            }
+        }
+        "emoji" => {
+            if let Some(name) = element.name.as_deref().filter(|n| !n.is_empty()) {
+                parts.push(format!(":{name}:"));
+            }
+        }
+        "broadcast" => {
+            if let Some(range) = element.range.as_deref().filter(|r| !r.is_empty()) {
+                parts.push(format!("<!{range}>"));
+            }
+        }
+        _ => {}
+    }
     // Leaf text: object {text} or bare string (link elements).
     if let Some(value) = &element.text {
         if let Some(s) = value.as_str() {
@@ -907,6 +954,69 @@ mod tests {
         assert!(item.attention);
         assert!(item.source_unread, "new arrivals are unread");
         assert_eq!(item.thread_id.as_deref(), Some("C1:1712345678.012345"));
+    }
+
+    #[test]
+    fn maps_label_form_mention_with_attention() {
+        // `<@U0|label>` must classify as a mention even though the bare
+        // `<@U0>` token never appears.
+        let item = map_message(
+            "slack-acme",
+            &channel("C1", Some("eng"), false),
+            &message("1712345999.5", "<@U0|wael> can you look?", Some("U1")),
+            &identities(),
+            "U0",
+            "https://acme.slack.com",
+            true,
+        );
+        assert_eq!(item.kind, EventKind::Mention);
+        assert!(item.attention);
+    }
+
+    #[test]
+    fn rich_text_user_channel_emoji_render_and_mention() {
+        // Real `rich_text_section` payload: user/channel/emoji elements
+        // carry user_id/channel_id/name, not text.
+        let raw: RawMessage = serde_json::from_value(serde_json::json!({
+            "ts": "1712345999.5",
+            "text": "",
+            "user": "U1",
+            "blocks": [{
+                "type": "rich_text",
+                "block_id": "b1",
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [
+                        {"type": "user", "user_id": "U0"},
+                        {"type": "text", "text": " please review "},
+                        {"type": "channel", "channel_id": "C1"},
+                        {"type": "text", "text": " "},
+                        {"type": "emoji", "name": "eyes"}
+                    ]
+                }]
+            }]
+        }))
+        .expect("rich_text payload parses");
+        let item = map_message(
+            "slack-acme",
+            &channel("C1", Some("eng"), false),
+            &raw,
+            &identities(),
+            "U0",
+            "https://acme.slack.com",
+            true,
+        );
+        let body = item.body.as_str();
+        assert!(body.contains("@U0"), "rendered mention: {body}");
+        assert!(body.contains("#C1"), "rendered channel: {body}");
+        assert!(body.contains(":eyes:"), "rendered emoji: {body}");
+        assert_eq!(item.kind, EventKind::Mention, "block-only own mention");
+        assert!(item.attention);
+        assert!(
+            item.title.contains("@U0"),
+            "title includes rendered mention: {:?}",
+            item.title
+        );
     }
 
     #[test]

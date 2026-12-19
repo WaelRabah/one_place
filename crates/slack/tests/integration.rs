@@ -1728,3 +1728,246 @@ async fn truncated_backfill_retries_as_read_and_completed_channel_not_refetched(
         .expect("task joins")
         .expect("join ok");
 }
+
+/// Issue 12: an all-empty initial backfill stages no snapshot members,
+/// so the ingestor's abandoned-snapshot guard would skip the
+/// SnapshotDone and never save the cursor — every restart reran the
+/// full initial snapshot. The plugin must commit the cursor mutations
+/// (users cache, channel watermarks, backfill_done flags) with a
+/// cursor-only incremental batch instead.
+#[tokio::test]
+async fn empty_backfill_persists_cursor_via_cursor_only_batch() {
+    let mut config = FakeConfig::default();
+    config.channels.insert("C1".into(), Vec::new());
+    config.channels.insert("D1".into(), Vec::new());
+    let server = FakeSlack::spawn_with(config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        one_place_sdk::Cursor::new(),
+        secrets,
+    );
+
+    let plugin = Arc::new(SlackPlugin::new());
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    // Drain until SnapshotDone, applying every batch to the ingestor.
+    // A cursor-only incremental batch must arrive before/with it.
+    let mut saw_cursor_only_batch = false;
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                if batch.snapshot_id.is_none() && batch.items.is_empty() && batch.cursor.is_some() {
+                    saw_cursor_only_batch = true;
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => break,
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(
+        saw_cursor_only_batch,
+        "empty backfill must emit a cursor-only incremental batch"
+    );
+
+    // The cursor persisted through the ingestor: users cache, channel
+    // watermarks (complete empty fetches set latest=now), backfill_done.
+    let stored = ingestor
+        .store()
+        .load_cursor("slack-acme")
+        .unwrap()
+        .expect("cursor persisted");
+    assert!(
+        stored.get("channels").is_some(),
+        "channels present in stored cursor"
+    );
+    assert!(stored.get("channels.C1.latest").is_some());
+    assert!(stored.get("channels.D1.latest").is_some());
+    assert_eq!(
+        stored
+            .get("channels.C1.backfill_done")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        stored
+            .get("channels.D1.backfill_done")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        stored.get_str("users.U1"),
+        Some("priya"),
+        "users cache persisted"
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // Restart with the persisted cursor: `channels` present routes past
+    // the initial snapshot (no SnapshotDone this run).
+    let restart_cursor = ingestor
+        .store()
+        .load_cursor("slack-acme")
+        .unwrap()
+        .expect("cursor persisted");
+    let (control_tx2, control2) = tokio::sync::mpsc::channel(32);
+    let (out_tx2, mut out_rx2) = tokio::sync::mpsc::channel(64);
+    let secrets2: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets2.set("slack-acme", "token", "xoxp-test").unwrap();
+    let ctx2 = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        restart_cursor,
+        secrets2,
+    );
+    let plugin2 = Arc::new(SlackPlugin::new());
+    let task2 = tokio::spawn(async move {
+        plugin2
+            .run(ctx2, control2, out_tx2)
+            .await
+            .expect("plugin run ok")
+    });
+
+    // The incremental poll ends with a cursor-only tail batch; seeing
+    // one without any SnapshotDone proves the snapshot did not rerun.
+    let mut saw_snapshot_done = false;
+    let mut saw_batch = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !saw_batch {
+        match tokio::time::timeout(Duration::from_secs(5), out_rx2.recv()).await {
+            Ok(Some(PluginOutput::Batch(batch))) => {
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+                saw_batch = true;
+            }
+            Ok(Some(PluginOutput::SnapshotDone { .. })) => {
+                saw_snapshot_done = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(saw_batch, "restart emitted an incremental batch");
+    assert!(
+        !saw_snapshot_done,
+        "restart must not rerun the initial snapshot"
+    );
+
+    control_tx2.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task2)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+/// Issue 12 (truncated variant): every channel's first history page
+/// fails (fetch incomplete, zero items staged). The cursor must still
+/// persist — with backfill_done=false and no watermark — via the
+/// cursor-only batch, so a restart routes to the pending-backfill
+/// retry path instead of a fresh full snapshot.
+#[tokio::test]
+async fn truncated_empty_backfill_persists_pending_flags() {
+    let mut config = FakeConfig::default();
+    config.channels.insert("C1".into(), Vec::new());
+    config.channels.insert("D1".into(), Vec::new());
+    config.fail_on_page = Some(1);
+    let server = FakeSlack::spawn_with(config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        one_place_sdk::Cursor::new(),
+        secrets,
+    );
+
+    let plugin = Arc::new(SlackPlugin::new());
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => break,
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    let stored = ingestor
+        .store()
+        .load_cursor("slack-acme")
+        .unwrap()
+        .expect("cursor persisted despite all-truncated backfill");
+    assert_eq!(
+        stored
+            .get("channels.C1.backfill_done")
+            .and_then(|v| v.as_bool()),
+        Some(false),
+        "truncated channel stays pending-backfill"
+    );
+    assert_eq!(
+        stored
+            .get("channels.D1.backfill_done")
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        stored.get("channels.C1.latest").is_none(),
+        "no watermark past an unfetched tail"
+    );
+    assert!(stored.get("channels").is_some());
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
