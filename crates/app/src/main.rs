@@ -1704,22 +1704,36 @@ fn main_row(state: &App, t: Tokens) -> Element<'_, Message> {
         .into()
 }
 
-/// Folder chips for the rail: per-folder unread counts aggregated
-/// across the instances in scope, so two mail sources both syncing
-/// `inbox` render one chip (per_folder keys are "<instance>\0<folder>").
+/// Folder chips for the rail: driven by per-folder totals (so a folder
+/// stays on the rail once all its mail is read), with the unread sum
+/// from `per_folder` as the badge (0 for a read-only folder, which
+/// renders as a faint zero). Totals are aggregated across the
+/// instances in scope, so two mail sources both syncing `inbox` render
+/// one chip (map keys are "<instance>\0<folder>").
 fn merged_folder_chips(
     source: Option<&str>,
     per_folder: &BTreeMap<String, u64>,
+    per_folder_totals: &BTreeMap<String, u64>,
 ) -> Vec<(String, u64)> {
-    let mut merged: BTreeMap<String, u64> = BTreeMap::new();
-    for (key, unread) in per_folder {
+    let in_scope = |key: &str| -> Option<String> {
         let Some((instance, folder)) = key.split_once('\0') else {
-            continue;
+            return None;
         };
         if source.is_some_and(|source| source != instance) {
-            continue;
+            return None;
         }
-        *merged.entry(folder.to_owned()).or_insert(0) += *unread;
+        Some(folder.to_owned())
+    };
+    let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+    for key in per_folder_totals.keys() {
+        if let Some(folder) = in_scope(key) {
+            merged.entry(folder).or_insert(0);
+        }
+    }
+    for (key, unread) in per_folder {
+        if let Some(folder) = in_scope(key) {
+            *merged.entry(folder).or_insert(0) += *unread;
+        }
     }
     merged.into_iter().collect()
 }
@@ -1898,12 +1912,18 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
         ));
 
     // Folder navigation appears only when some source reports folders:
-    // "All folders" plus each folder with its unread count. Per-folder
-    // counts are keyed "<instance>\0<folder>"; chips merge by folder name
-    // across the instances in scope (the selected source, or all
-    // instances when "All sources" is picked), matching how the store
-    // filters `i.folder` across instances.
-    let folder_chips = merged_folder_chips(state.source.as_deref(), &state.counts.per_folder);
+    // "All folders" plus each folder with its unread count. Chips come
+    // from per-folder totals, so a folder stays on the rail (with a
+    // zero badge) even when all its mail is read; counts are keyed
+    // "<instance>\0<folder>"; chips merge by folder name across the
+    // instances in scope (the selected source, or all instances when
+    // "All sources" is picked), matching how the store filters
+    // `i.folder` across instances.
+    let folder_chips = merged_folder_chips(
+        state.source.as_deref(),
+        &state.counts.per_folder,
+        &state.counts.per_folder_totals,
+    );
     if !folder_chips.is_empty() {
         content = content
             .push(space::vertical().height(Length::Fixed(18.0)))
@@ -2774,15 +2794,57 @@ mod tests {
             ("mail-b\0sentitems".to_owned(), 1),
             ("malformed-key".to_owned(), 9),
         ]);
+        let per_folder_totals = BTreeMap::from([
+            ("mail-a\0inbox".to_owned(), 5),
+            ("mail-b\0inbox".to_owned(), 7),
+            ("mail-b\0sentitems".to_owned(), 4),
+            ("malformed-key".to_owned(), 9),
+        ]);
         assert_eq!(
-            super::merged_folder_chips(None, &per_folder),
+            super::merged_folder_chips(None, &per_folder, &per_folder_totals),
             vec![("inbox".to_owned(), 5), ("sentitems".to_owned(), 1)]
         );
         assert_eq!(
-            super::merged_folder_chips(Some("mail-a"), &per_folder),
+            super::merged_folder_chips(Some("mail-a"), &per_folder, &per_folder_totals),
             vec![("inbox".to_owned(), 2)]
         );
-        assert!(super::merged_folder_chips(Some("other"), &per_folder).is_empty());
+        assert!(
+            super::merged_folder_chips(Some("other"), &per_folder, &per_folder_totals).is_empty()
+        );
+    }
+
+    #[test]
+    fn folder_chip_survives_fully_read_folder() {
+        // "sentitems" has rows but zero unread: the chip stays with a 0
+        // badge instead of vanishing from the rail.
+        let per_folder = BTreeMap::from([
+            ("mail-a\0inbox".to_owned(), 2),
+            ("mail-a\0sentitems".to_owned(), 0),
+        ]);
+        let per_folder_totals = BTreeMap::from([
+            ("mail-a\0inbox".to_owned(), 4),
+            ("mail-a\0sentitems".to_owned(), 6),
+            ("mail-b\0archive".to_owned(), 3),
+        ]);
+        assert_eq!(
+            super::merged_folder_chips(None, &per_folder, &per_folder_totals),
+            vec![
+                ("archive".to_owned(), 0),
+                ("inbox".to_owned(), 2),
+                ("sentitems".to_owned(), 0),
+            ]
+        );
+        // Source scoping still applies on totals: only mail-a's folders.
+        assert_eq!(
+            super::merged_folder_chips(Some("mail-a"), &per_folder, &per_folder_totals),
+            vec![("inbox".to_owned(), 2), ("sentitems".to_owned(), 0)]
+        );
+        // A folder present only in totals (never unread recently)
+        // still shows with a zero badge.
+        assert_eq!(
+            super::merged_folder_chips(Some("mail-b"), &per_folder, &per_folder_totals),
+            vec![("archive".to_owned(), 0)]
+        );
     }
 
     #[test]

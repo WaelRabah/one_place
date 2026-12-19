@@ -726,6 +726,11 @@ pub struct Counts {
     /// `inbox` never merge into one chip. Items without a folder are
     /// not counted here.
     pub per_folder: BTreeMap<String, u64>,
+    /// Total items per (instance, folder label), keyed like
+    /// `per_folder`. Unlike `per_folder` this survives reads, so the
+    /// rail can keep showing a folder (with a zero badge) after all
+    /// its mail is read. Items without a folder are not counted here.
+    pub per_folder_totals: BTreeMap<String, u64>,
 }
 
 fn query_rows(
@@ -818,6 +823,10 @@ impl Store {
                         .per_folder
                         .entry(format!("{inst}\0{folder}"))
                         .or_insert(0) += unread as u64;
+                    *counts
+                        .per_folder_totals
+                        .entry(format!("{inst}\0{folder}"))
+                        .or_insert(0) += total as u64;
                 }
                 *counts.per_instance.entry(inst).or_insert(0) += unread as u64;
             }
@@ -1563,6 +1572,17 @@ mod tests {
         assert_eq!(counts.per_folder.get("work-mail\0inbox"), Some(&2));
         assert_eq!(counts.per_folder.get("work-mail\0sentitems"), Some(&1));
         assert_eq!(counts.per_folder.len(), 2, "folderless items excluded");
+        assert_eq!(
+            counts.per_folder_totals.get("work-mail\0inbox"),
+            Some(&2),
+            "totals match per_folder before any read"
+        );
+        assert_eq!(counts.per_folder_totals.get("work-mail\0sentitems"), Some(&1));
+        assert_eq!(
+            counts.per_folder_totals.len(),
+            2,
+            "folderless items excluded from totals too"
+        );
 
         store.mark_read(&ItemKey::new("work-mail", "m1")).unwrap();
         let counts = store.counts(Some("work-mail")).unwrap();
@@ -1572,6 +1592,22 @@ mod tests {
             "read mail drops out"
         );
         assert_eq!(counts.per_folder.get("work-mail\0sentitems"), Some(&1));
+        assert_eq!(
+            counts.per_folder_totals.get("work-mail\0inbox"),
+            Some(&2),
+            "totals keep a fully-present folder after reads"
+        );
+        assert_eq!(counts.per_folder_totals.get("work-mail\0sentitems"), Some(&1));
+
+        // Read everything in the folder: unread drops to zero, totals
+        // stay, so the folder remains navigable.
+        store.mark_read(&ItemKey::new("work-mail", "m2")).unwrap();
+        store.mark_read(&ItemKey::new("work-mail", "m3")).unwrap();
+        let counts = store.counts(Some("work-mail")).unwrap();
+        assert_eq!(counts.per_folder.get("work-mail\0inbox"), Some(&0));
+        assert_eq!(counts.per_folder.get("work-mail\0sentitems"), Some(&0));
+        assert_eq!(counts.per_folder_totals.get("work-mail\0inbox"), Some(&2));
+        assert_eq!(counts.per_folder_totals.get("work-mail\0sentitems"), Some(&1));
     }
 
     #[test]
@@ -1598,10 +1634,14 @@ mod tests {
             2,
             "each instance keeps its own inbox"
         );
+        assert_eq!(counts.per_folder_totals.get("mail-a\0inbox"), Some(&1));
+        assert_eq!(counts.per_folder_totals.get("mail-b\0inbox"), Some(&2));
 
         let counts = store.counts(Some("mail-b")).unwrap();
         assert_eq!(counts.per_folder.len(), 1);
         assert_eq!(counts.per_folder.get("mail-b\0inbox"), Some(&2));
+        assert_eq!(counts.per_folder_totals.len(), 1);
+        assert_eq!(counts.per_folder_totals.get("mail-b\0inbox"), Some(&2));
     }
 
     #[test]
