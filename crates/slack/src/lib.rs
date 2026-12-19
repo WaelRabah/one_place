@@ -18,9 +18,13 @@
 //! 4. Steady state: per-channel delta fetch with `oldest` = watermark;
 //!    new messages arrive *unread* (`source_unread = true`), watermarks
 //!    advance in incremental batches. Reading happens locally.
+//!    Channels whose initial backfill truncated are tracked explicitly
+//!    (`backfill_done`) and re-enter the backfill path here — arriving
+//!    read, budget-bounded — instead of delta-ing from watermark 0,
+//!    which would refetch their whole history as unread arrivals.
 //!
-//! Cursor (documented in the SDK): `{ channels: { "<id>": { "latest" } },
-//! users: { "<id>": name } }`.
+//! Cursor (documented in the SDK): `{ channels: { "<id>": { "latest",
+//! "backfill_done" } }, users: { "<id>": name } }`.
 
 pub mod model;
 pub mod socket;
@@ -353,26 +357,37 @@ async fn backfill_snapshot(
 
         emit_channel_page(ctx, state, channel, messages, snapshot_id, out).await?;
 
-        // Watermark per channel: the newest ts fetched this sync.
-        // Sound when paging exhausted the channel OR stopped at the
+        // Per-channel completion, recorded explicitly in the cursor:
+        // `SnapshotDone` below commits the whole cursor — watermarks
+        // AND these flags together — so a channel whose backfill
+        // truncated must NOT be inferred "complete" from the mere
+        // presence of `channels` in the cursor on a later run (that
+        // presence is what routes every later sync past this path).
+        //
+        // Watermark: the newest ts fetched this sync. Sound when
+        // paging exhausted the channel OR stopped at the
         // `history_limit` budget (deliberately fetched only the newest
         // N — everything older is simply not backfilled, and later
         // deltas resume from this watermark). Unsound on an error
         // truncation: the fetched set is the newest prefix and the
-        // unfetched older tail would be skipped forever, so we set no
-        // watermark (the next run retries the backfill). Everything
-        // fetched arrived as read history.
+        // unfetched older tail would be skipped forever, so we leave
+        // `latest` unset (and `backfill_done` false) and
+        // `poll_incremental` retries this channel through the backfill
+        // path, arriving read — never as unread delta entries from 0.
+        // Everything fetched here arrived as read history.
         if fetched.complete() {
             let watermark = match newest_ts(messages) {
                 Some(newest) => newest,
                 None => chrono::Utc::now().timestamp() as f64,
             };
             cursor.set(&format!("channels.{}.latest", channel.id), watermark);
-        } else if !messages.is_empty() {
+            set_backfill_done(cursor, &channel.id, true);
+        } else {
+            set_backfill_done(cursor, &channel.id, false);
             tracing::warn!(
                 channel = %channel.id,
                 fetched = messages.len(),
-                "backfill paging truncated by error; watermark not set (will retry)"
+                "backfill paging truncated by error; no watermark set, channel stays marked pending-backfill (retried as read history next sync)"
             );
         }
 
@@ -402,6 +417,30 @@ async fn backfill_snapshot(
     Ok(())
 }
 
+/// Record one channel's backfill state in the cursor. `false` marks
+/// the channel pending-backfill: its initial backfill truncated (or
+/// never ran) and `poll_incremental` must retry it through the
+/// backfill path, arriving read, until a fetch completes.
+fn set_backfill_done(cursor: &mut Cursor, channel_id: &str, done: bool) {
+    cursor.set(&format!("channels.{channel_id}.backfill_done"), done);
+}
+
+/// Whether the channel's initial backfill completed. A channel with
+/// no `backfill_done` marker at all predates the marker (or was never
+/// enumerated): fall back to the presence of a watermark — a cursor
+/// seeded with `latest` by hand (older installs, tests) is a channel
+/// with an established position, so delta from it as before. Only an
+/// explicit `false` (a truncated backfill) or the total absence of
+/// both markers (never backfilled) routes through the backfill path.
+fn is_backfill_done(cursor: &Cursor, channel_id: &str) -> bool {
+    match cursor.get(&format!("channels.{channel_id}.backfill_done")) {
+        Some(value) => value.as_bool().unwrap_or(false),
+        None => cursor
+            .get(&format!("channels.{channel_id}.latest"))
+            .is_some(),
+    }
+}
+
 /// Steady state: per-channel deltas since the watermark. New messages
 /// arrive unread. History pages by 200 until the range since the
 /// watermark is exhausted. If paging stops early (page error), the
@@ -417,6 +456,16 @@ async fn backfill_snapshot(
 /// describes. (Note: incremental batches commit their cursor per
 /// batch, unlike snapshot batches whose cursor lands with
 /// `SnapshotDone`.)
+///
+/// One exception: a channel whose initial backfill never completed
+/// (`backfill_done = false`, e.g. its `SnapshotDone` committed the
+/// other channels' watermarks but left this one pending) re-enters
+/// the backfill path — budget-bounded like the first run, arriving
+/// read — instead of delta-ing from watermark 0, which would
+/// refetch its whole history as unread new arrivals (version-bumping
+/// the read rows the truncated backfill already staged). On
+/// completion its pending mark clears and the watermark is set, in
+/// the same cursor commit.
 pub(crate) async fn poll_incremental(
     ctx: &PluginContext,
     token: &str,
@@ -430,6 +479,92 @@ pub(crate) async fn poll_incremental(
     state.channels = channels.iter().map(|c| (c.id.clone(), c.clone())).collect();
     let api_base = options.base_url.clone();
     for channel in &channels {
+        if !is_backfill_done(cursor, &channel.id) {
+            // Pending backfill: retry as history, not as deltas.
+            // Budget-bounded like the first run; items arrive read.
+            // On truncation the fetched newest prefix is emitted (the
+            // store dedupes it against the earlier truncated stage)
+            // and the channel stays pending; on completion the
+            // pending mark clears with the watermark.
+            let fetched = fetch_channel_history(
+                ctx,
+                &api_base,
+                token,
+                &channel.id,
+                None,
+                options.history_limit(),
+            )
+            .await;
+            let messages = &fetched.messages;
+            let mut items: Vec<Item> = messages
+                .iter()
+                .map(|m| {
+                    model::map_message(
+                        &ctx.instance,
+                        channel,
+                        m,
+                        &state.identities,
+                        &state.own_user_id,
+                        &state.team_url,
+                        false,
+                    )
+                })
+                .collect();
+            // Thread expansion, mirroring `backfill_snapshot`.
+            for message in messages {
+                if message.reply_count > 0 && message.thread_ts.as_deref() == Some(&message.ts) {
+                    let replies = fetch_history_pages(
+                        ctx,
+                        &api_base,
+                        token,
+                        &HistoryParams {
+                            method: "conversations.replies",
+                            channel_id: &channel.id,
+                            thread_ts: Some(&message.ts),
+                            oldest: None,
+                            budget: HISTORY_PAGE,
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|_| empty_fetch())
+                    .messages;
+                    items.extend(replies.iter().map(|m| {
+                        model::map_message(
+                            &ctx.instance,
+                            channel,
+                            m,
+                            &state.identities,
+                            &state.own_user_id,
+                            &state.team_url,
+                            false,
+                        )
+                    }));
+                }
+            }
+            if fetched.complete() {
+                let watermark = match newest_ts(messages) {
+                    Some(newest) => newest,
+                    None => chrono::Utc::now().timestamp() as f64,
+                };
+                cursor.set(&format!("channels.{}.latest", channel.id), watermark);
+                set_backfill_done(cursor, &channel.id, true);
+            } else {
+                // Stays pending. The fetched prefix emits below with
+                // the cursor riding the final chunk: the cursor
+                // commits the OTHER channels' progress from this poll
+                // (and the still-false flag), never a watermark past
+                // the unfetched tail.
+                tracing::warn!(
+                    channel = %channel.id,
+                    fetched = messages.len(),
+                    "pending backfill truncated again; channel stays pending (retried next sync)"
+                );
+            }
+            if !items.is_empty() {
+                emit_incremental(ctx, items, Some(cursor.clone()), out).await?;
+            }
+            continue;
+        }
         let watermark = cursor
             .get_f64(&format!("channels.{}.latest", channel.id))
             .unwrap_or(0.0);
@@ -522,6 +657,21 @@ pub(crate) async fn poll_incremental(
         }
         emit_incremental(ctx, items, Some(cursor.clone()), out).await?;
     }
+    // Every poll ends with exactly one cursor-only batch via
+    // `emit_incremental`'s empty path. Channels whose items rode the
+    // per-channel batches above already committed the cursor with
+    // those items; this tail emission covers the cases with nothing
+    // to ride on (a pending channel that completed with zero
+    // messages, an empty-but-complete delta fetch) and re-commits
+    // the final cursor value after the last per-channel batch (a
+    // harmless idempotent save when the last advancing channel was
+    // also the last to emit). Emitting unconditionally — once per
+    // poll, not per channel — keeps hosts and tests able to
+    // synchronize on "the poll finished" without racing an empty
+    // poll that emitted nothing at all; the batch carries no items,
+    // so the store's ingest report stays `inbox_changed = false` and
+    // no UI churn follows.
+    emit_incremental(ctx, Vec::new(), Some(cursor.clone()), out).await?;
     Ok(())
 }
 
