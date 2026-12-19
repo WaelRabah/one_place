@@ -1396,3 +1396,91 @@ async fn socket_out_of_order_older_message_is_retained() {
 
     shutdown_setup(setup).await;
 }
+
+/// (f) S1b: every mapped message carries its conversation — channel
+/// id + `#name` label, DM id + counterpart display name — and the
+/// store aggregates by them (`Store::conversations`).
+#[tokio::test]
+async fn backfill_stores_conversation_id_and_context_label() {
+    let server = FakeSlack::spawn();
+    NEW_MESSAGE.store(false, Ordering::SeqCst);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        one_place_sdk::Cursor::new(),
+        secrets,
+    );
+
+    let plugin = Arc::new(SlackPlugin::new());
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    // Backfill to SnapshotDone (default fixtures: D1 DM + C1 channel).
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => break,
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    let store = ingestor.store();
+    let rows = store_page(&ingestor, 100);
+    assert!(!rows.is_empty(), "backfill produced rows");
+    for row in &rows {
+        let channel = row
+            .native_id
+            .split(':')
+            .next()
+            .expect("native_id is channel:ts");
+        assert_eq!(
+            row.conversation_id.as_deref(),
+            Some(channel),
+            "row {} carries its channel as conversation_id",
+            row.native_id
+        );
+        let label = row.context_label.as_deref().expect("context_label set");
+        match channel {
+            "C1" => assert_eq!(label, "#eng-platform"),
+            "D1" => assert_eq!(label, "Dana Chen"),
+            other => panic!("unexpected channel {other} with label {label}"),
+        }
+    }
+
+    // The roll-up groups both conversations with S1b labels.
+    let convs = store.conversations(Some("slack-acme")).unwrap();
+    let ids: Vec<&str> = convs.iter().map(|c| c.conversation_id.as_str()).collect();
+    assert!(ids.contains(&"C1") && ids.contains(&"D1"), "got {ids:?}");
+    let c1 = convs.iter().find(|c| c.conversation_id == "C1").unwrap();
+    assert_eq!(c1.label, "#eng-platform");
+    let d1 = convs.iter().find(|c| c.conversation_id == "D1").unwrap();
+    assert_eq!(d1.label, "Dana Chen");
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}

@@ -484,5 +484,7 @@ fn synthesize_channel(state: &mut SlackState, channel_id: &str, raw: &RawMessage
         is_im: channel_type == "im",
         user: None,
         channel_type: Some(channel_type),
+        members: Vec::new(),
+        num_members: None,
     }
 }
