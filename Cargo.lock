@@ -2576,15 +2576,9 @@ dependencies = [
 name = "one-place-core"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "chrono",
  "dirs",
- "one-place-github",
- "one-place-gitlab",
- "one-place-graph-mail",
- "one-place-mock",
  "one-place-sdk",
- "one-place-slack",
  "reqwest",
  "rusqlite",
  "serde",
@@ -2592,9 +2586,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml",
  "tracing",
- "uuid",
 ]
 
 [[package]]
