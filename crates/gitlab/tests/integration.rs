@@ -473,7 +473,8 @@ async fn description_read_enriches_and_degrades() {
 
     let mr = rows.iter().find(|r| r.native_id == "1").unwrap();
     assert!(
-        mr.body_md.contains("requested your review"),
+        mr.body_md
+            .contains("Author 1 · **requested your review** in **platform / api**"),
         "{}",
         mr.body_md
     );

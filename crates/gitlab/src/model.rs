@@ -216,8 +216,8 @@ fn todo_body(raw: &RawTodo, description: Option<&str>) -> String {
     let mut lines: Vec<String> = vec![format!(
         "{} · **{}** in **{}**",
         raw.author.name,
-        raw.project.name,
-        action_label(&raw.action_name)
+        action_label(&raw.action_name),
+        raw.project.name
     )];
     if let Some((reference, title)) = target_reference(raw) {
         let mut line = format!("**{reference}**");
@@ -356,7 +356,10 @@ mod tests {
         );
         assert!(item.body.is_markdown());
         let body = item.body.as_str();
-        assert!(body.contains("requested your review"), "{body}");
+        assert!(
+            body.contains("Priya Nair · **requested your review** in **platform / api**"),
+            "{body}"
+        );
         assert!(body.contains("**!482**"), "{body}");
         assert!(body.contains("feat: token-bucket limiter"), "{body}");
         assert!(body.contains("backend, urgent"), "{body}");
@@ -378,7 +381,10 @@ mod tests {
         );
         let body = item.body.as_str();
         let split = body.find("---").expect("description divider");
-        assert!(body[..split].contains("requested your review"), "{body}");
+        assert!(
+            body[..split].contains("Priya Nair · **requested your review** in **platform / api**"),
+            "{body}"
+        );
         assert!(
             body[split..].contains("Adds a token-bucket limiter."),
             "{body}"
