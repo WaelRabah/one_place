@@ -834,6 +834,7 @@ fn sanitize_fts_query(input: &str) -> String {
                 .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '_')
         })
         .take(8)
+        .map(|term| format!("{term}*"))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -979,6 +980,35 @@ mod tests {
         store
             .with_tx(|tx| write_item(tx, item, version))
             .expect("write");
+    }
+
+    #[test]
+    fn search_matches_prefixes_titles_and_bodies() {
+        let (_dir, store) = store();
+        let mut deploy = item("github", "1", "Deploy pipeline broken");
+        deploy.body = Body::plain("the release workflow failed on staging");
+        write(&store, &deploy, 1);
+        let mut lunch = item("slack-acme", "2", "lunch?");
+        lunch.body = Body::markdown("sandwiches in the kitchen");
+        write(&store, &lunch, 1);
+
+        // Partial words match (prefix search), across title and body.
+        let hits = store.search("depl", 50).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].native_id, "1");
+
+        let hits = store.search("kitc", 50).expect("search");
+        assert_eq!(hits.len(), 1, "body text is indexed");
+        assert_eq!(hits[0].native_id, "2");
+
+        // Multiple terms are ANDed.
+        let hits = store.search("deploy broken", 50).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert!(store.search("deploy sandwiches", 50).unwrap().is_empty());
+
+        // Junk input never produces a broken MATCH query.
+        assert!(store.search("", 50).unwrap().is_empty());
+        assert!(store.search("\" (( or", 50).unwrap().is_empty());
     }
 
     #[test]

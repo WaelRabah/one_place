@@ -38,6 +38,7 @@ const PAGE_SIZE: u32 = 100;
 
 const PALETTE_INPUT_ID: &str = "palette-input";
 const AUTH_INPUT_ID: &str = "auth-input";
+const SEARCH_INPUT_ID: &str = "search-input";
 
 /// Plugins the Add-source form can create (registry ids).
 const KNOWN_PLUGINS: &[&str] = &["github", "gitlab", "slack", "graph-mail", "mock"];
@@ -114,6 +115,10 @@ enum Message {
     AuthInput(String),
     AuthSubmit,
     AuthDismiss,
+    // Full-text search (step 17).
+    ToggleSearch,
+    SearchInput(String),
+    ClearSearch,
 }
 
 /// One selectable command in the ⌘K palette.
@@ -132,6 +137,7 @@ enum CommandAction {
     ToggleTheme,
     ToggleMotion,
     ToggleSettings,
+    ToggleSearch,
 }
 
 /// One pending plugin login flow, shown as a modal.
@@ -163,6 +169,11 @@ struct App {
     counts: Counts,
     health: Vec<(String, String, SyncState)>,
     detail: Option<Vec<ItemRow>>,
+
+    /// Full-text search mode (FTS5 across title + body).
+    searching: bool,
+    search_input: String,
+    search_count: u64,
 
     source: Option<String>,
     kind_filter: Option<EventKind>,
@@ -246,6 +257,9 @@ impl App {
             counts: Counts::default(),
             health: Vec::new(),
             detail: None,
+            searching: false,
+            search_input: String::new(),
+            search_count: 0,
             source: None,
             kind_filter: None,
             unread_only: false,
@@ -307,15 +321,29 @@ impl App {
     }
 
     fn reload(&mut self) {
-        match self.app.page(&self.page_query()) {
-            Ok(rows) => {
-                if self.selected >= rows.len() {
-                    self.selected = rows.len().saturating_sub(1);
+        if self.searching && !self.search_input.trim().is_empty() {
+            match self.app.search(self.search_input.trim(), 200) {
+                Ok(rows) => {
+                    if self.selected >= rows.len() {
+                        self.selected = rows.len().saturating_sub(1);
+                    }
+                    self.search_count = rows.len() as u64;
+                    self.rows = rows;
+                    self.error = None;
                 }
-                self.rows = rows;
-                self.error = None;
+                Err(e) => self.error = Some(e.to_string()),
             }
-            Err(e) => self.error = Some(e.to_string()),
+        } else {
+            match self.app.page(&self.page_query()) {
+                Ok(rows) => {
+                    if self.selected >= rows.len() {
+                        self.selected = rows.len().saturating_sub(1);
+                    }
+                    self.rows = rows;
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            }
         }
         if let Ok(counts) = self.app.counts(self.source.as_deref()) {
             self.counts = counts;
@@ -486,6 +514,10 @@ impl App {
             Command {
                 label: "Open settings".into(),
                 action: CommandAction::ToggleSettings,
+            },
+            Command {
+                label: "Search everything".into(),
+                action: CommandAction::ToggleSearch,
             },
             Command {
                 label: if self.dark {
@@ -783,6 +815,32 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
         Message::AuthDismiss => {
             state.pending_auth = None;
         }
+        // --- Search (step 17). ---------------------------------------
+        Message::ToggleSearch => {
+            if state.searching {
+                state.searching = false;
+                state.search_input.clear();
+                state.selected = 0;
+                state.reload();
+            } else {
+                state.searching = true;
+                state.search_input.clear();
+                state.selected = 0;
+                state.reload();
+                return iced::widget::operation::focus(iced::widget::Id::new(SEARCH_INPUT_ID));
+            }
+        }
+        Message::SearchInput(value) => {
+            state.search_input = value;
+            state.selected = 0;
+            state.reload();
+        }
+        Message::ClearSearch => {
+            state.searching = false;
+            state.search_input.clear();
+            state.selected = 0;
+            state.reload();
+        }
         Message::Key { key, command } => {
             // The palette captures plain typing; everything else is global.
             if state.palette_open {
@@ -803,11 +861,52 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                     _ => Task::none(),
                 };
             }
+            // The search box and settings forms capture plain typing
+            // too — a typed "d" must never dismiss an item.
+            if state.searching {
+                return match key {
+                    Key::Named(Named::Escape) => update(state, Message::ClearSearch),
+                    Key::Named(Named::ArrowDown) => {
+                        state.move_selection(1);
+                        Task::none()
+                    }
+                    Key::Named(Named::ArrowUp) => {
+                        state.move_selection(-1);
+                        Task::none()
+                    }
+                    Key::Named(Named::Enter) => {
+                        state.set_detail(true);
+                        Task::none()
+                    }
+                    Key::Character(ref ch) if command && ch.as_str() == "k" => {
+                        state.toggle_palette()
+                    }
+                    _ => Task::none(),
+                };
+            }
+            if state.settings_open {
+                return match key {
+                    Key::Named(Named::Escape) => update(state, Message::ToggleSettings),
+                    Key::Character(ref ch)
+                        if command && (ch.as_str() == "," || ch.as_str() == "k") =>
+                    {
+                        update(state, Message::ToggleSettings)
+                    }
+                    _ => Task::none(),
+                };
+            }
             match key {
                 Key::Named(Named::ArrowDown) => state.move_selection(1),
                 Key::Named(Named::ArrowUp) => state.move_selection(-1),
                 Key::Named(Named::Enter) => state.set_detail(true),
-                Key::Named(Named::Escape) => state.set_detail(false),
+                Key::Named(Named::Escape) => {
+                    if state.detail_open {
+                        state.set_detail(false);
+                    }
+                }
+                Key::Character(ref ch) if !command && ch.as_str() == "/" => {
+                    return update(state, Message::ToggleSearch);
+                }
                 Key::Character(ref ch) if command && ch.as_str() == "k" => {
                     return state.toggle_palette();
                 }
@@ -857,6 +956,7 @@ impl CommandAction {
             Self::ToggleTheme => Message::ToggleTheme,
             Self::ToggleMotion => Message::ToggleReducedMotion,
             Self::ToggleSettings => Message::ToggleSettings,
+            Self::ToggleSearch => Message::ToggleSearch,
         }
     }
 }
@@ -1381,6 +1481,7 @@ fn header(state: &App, t: Tokens) -> Element<'_, Message> {
         logo,
         titles,
         space::horizontal(),
+        button(text("⌕ Search (/)").size(12)).on_press(Message::ToggleSearch),
         button(text("⌘K Commands").size(12)).on_press(Message::TogglePalette),
         button(text("⟳ Refresh (r)").size(12)).on_press(Message::Refresh),
         button(text(motion_label).size(12))
@@ -1676,20 +1777,53 @@ fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
             .width(Length::Fill)
     };
 
-    let head = row![
-        text("Inbox").size(15).font(Font {
-            weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
-        }),
-        text(
-            "↑↓ navigate · Enter open · u unread-only · d dismiss · \
-             1–9 sources · r refresh · t theme",
-        )
-        .size(12)
-        .color(t.faint),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+    let head = if state.searching {
+        row![
+            text("Search").size(15).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            text_input(
+                "Search everything — titles and bodies…",
+                &state.search_input
+            )
+            .id(iced::widget::Id::new(SEARCH_INPUT_ID))
+            .on_input(Message::SearchInput)
+            .size(13.5)
+            .padding([7, 11]),
+            text(if state.search_input.trim().is_empty() {
+                "type to search".to_owned()
+            } else {
+                format!(
+                    "{} result{} · Esc closes",
+                    state.search_count,
+                    if state.search_count == 1 { "" } else { "s" }
+                )
+            })
+            .size(12)
+            .color(t.faint),
+            button(text("✕").size(12))
+                .on_press(Message::ClearSearch)
+                .padding([4, 8]),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            text("Inbox").size(15).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            text(
+                "↑↓ navigate · Enter open · u unread-only · d dismiss · \
+                 / search · 1–9 sources · r refresh · t theme",
+            )
+            .size(12)
+            .color(t.faint),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+    };
 
     let body = column![head, scrollable(list).height(Length::Fill)]
         .spacing(10)

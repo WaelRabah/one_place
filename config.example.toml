@@ -1,0 +1,65 @@
+# One Place configuration — copy to:
+#   macOS: ~/Library/Application Support/one-place/config.toml
+#   Linux: ~/.config/one-place/config.toml
+#
+# Secrets (tokens) are NEVER stored here — they live in the OS
+# keychain, prompted by the app on first connect. This file only
+# declares which sources exist and how they behave.
+
+[ui]
+theme = "dark"              # "light" | "dark" | "system" (default)
+reduced_motion = false
+
+# ---------------------------------------------------------------------------
+# GitHub — notifications mirror with ETag polling; optional CI enrichment.
+# Prompts once for a personal access token (classic, "notifications" scope).
+# ---------------------------------------------------------------------------
+
+[sources.github]
+plugin = "github"
+# base_url = "https://github.example.com"   # GitHub Enterprise
+# enrich_ci = true                          # attach check-run outcomes
+# poll_secs = 60
+
+# ---------------------------------------------------------------------------
+# GitLab — todos inbox. Prompts once for a PAT (read_api).
+# ---------------------------------------------------------------------------
+
+[sources.gitlab-work]
+plugin = "gitlab"
+base_url = "https://gitlab.example.com"
+# poll_secs = 60
+
+# ---------------------------------------------------------------------------
+# Slack — Web API backfill by default; socket_mode adds live delivery.
+#   token     (xoxp-…)  user token, prompted on first connect
+#   app_token (xapp-…)  app-level token with connections:write, prompted
+#                       only when socket_mode = true
+# ---------------------------------------------------------------------------
+
+[sources.slack-acme]
+plugin = "slack"
+# socket_mode = true
+# poll_secs = 60
+# max_channels = 100
+
+# ---------------------------------------------------------------------------
+# Outlook / Microsoft 365 — needs an Azure app registration (public client,
+# delegated Mail.Read, no secret). Login is the device-code flow, prompted
+# on first connect.
+# ---------------------------------------------------------------------------
+
+[sources.work-mail]
+plugin = "graph-mail"
+tenant_id = "00000000-0000-0000-0000-000000000000"
+client_id = "00000000-0000-0000-0000-000000000000"
+# folder = "inbox"        # any well-known or custom folder name
+# poll_secs = 60
+
+# ---------------------------------------------------------------------------
+# Demo — the built-in mock plugin (this is what first run seeds).
+# ---------------------------------------------------------------------------
+
+[sources.demo]
+plugin = "mock"
+enabled = false            # flip to re-enable the demo source
