@@ -178,7 +178,10 @@ impl App {
             "gitlab",
             Arc::new(|| Arc::new(one_place_gitlab::GitlabPlugin)),
         );
-        supervisor.register("slack", Arc::new(|| Arc::new(one_place_slack::SlackPlugin)));
+        supervisor.register(
+            "slack",
+            Arc::new(|| Arc::new(one_place_slack::SlackPlugin::new())),
+        );
         let supervisor = Arc::new(supervisor);
 
         let config = load_or_seed_config();

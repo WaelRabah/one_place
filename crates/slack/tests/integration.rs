@@ -13,7 +13,7 @@ use std::time::Duration;
 use one_place_core::ingestor::Ingestor;
 use one_place_core::store::{PageQuery, Store};
 use one_place_sdk::auth::{Options, PluginContext};
-use one_place_sdk::{AuthAnswer, ControlMsg, PluginOutput, SourcePlugin};
+use one_place_sdk::{AuthAnswer, ControlMsg, PluginOutput, SecretStore, SourcePlugin};
 use one_place_slack::SlackPlugin;
 
 struct FakeSlack {
@@ -43,8 +43,9 @@ impl FakeSlack {
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
             let first_line = request.lines().next().unwrap_or_default().to_owned();
             let authorized = request.lines().any(|l| {
-                l.to_ascii_lowercase()
-                    .starts_with("authorization: bearer xoxp-")
+                let lower = l.to_ascii_lowercase();
+                lower.starts_with("authorization: bearer xoxp-")
+                    || lower.starts_with("authorization: bearer xapp-")
             });
 
             let path_query = first_line.split(' ').nth(1).unwrap_or_default();
@@ -103,6 +104,10 @@ impl FakeSlack {
             "/api/auth.test" => (
                 "200 OK",
                 r#"{"ok":true,"url":"http://fake","user":"wael","user_id":"U0","team":"Acme"}"#.into(),
+            ),
+            "/api/apps.connections.open" => (
+                "200 OK",
+                r#"{"ok":true,"url":"wss://fake.local/ws"}"#.into(),
             ),
             "/api/users.list" => (
                 "200 OK",
@@ -208,7 +213,7 @@ async fn backfill_snapshot_then_delta_arrives_unread() {
         cursor: Default::default(),
     };
 
-    let plugin = Arc::new(SlackPlugin);
+    let plugin = Arc::new(SlackPlugin::new());
     let task = tokio::spawn(async move {
         plugin
             .run(ctx, control, out_tx)
@@ -350,4 +355,231 @@ async fn backfill_snapshot_then_delta_arrives_unread() {
         .await
         .expect("task joins")
         .expect("join ok");
+}
+
+// ---------------------------------------------------------------------------
+// Socket Mode (step 13, ADR 0004)
+// ---------------------------------------------------------------------------
+
+/// In-memory Socket Mode transport: preloaded envelopes in, acks out.
+struct FakeSocket {
+    rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    acks: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl one_place_slack::socket::SocketTransport for FakeSocket {
+    async fn next_envelope(&mut self) -> Option<serde_json::Value> {
+        self.rx.recv().await
+    }
+
+    async fn send(&mut self, text: &str) -> Result<(), one_place_sdk::PluginError> {
+        self.acks.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+}
+
+fn events_envelope(id: &str, event: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": "events_api",
+        "envelope_id": id,
+        "payload": { "type": "event_callback", "event": event }
+    })
+}
+
+#[tokio::test]
+async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
+    let server = FakeSlack::spawn();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // Socket injection: envelopes in, acks recorded. The receiver is
+    // consumed on the (single) connect.
+    let (env_tx, env_rx) = tokio::sync::mpsc::channel(16);
+    let env_rx = std::sync::Mutex::new(Some(env_rx));
+    let acks: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let acks_for_connector = Arc::clone(&acks);
+    let connector: one_place_slack::socket::SocketConnector = Arc::new(move |url| {
+        assert_eq!(url, "wss://fake.local/ws", "apps.connections.open url");
+        let rx = env_rx.lock().unwrap().take().expect("one connect");
+        Box::new(FakeSocket {
+            rx,
+            acks: Arc::clone(&acks_for_connector),
+        })
+    });
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+
+    let mut options = serde_json::Map::new();
+    options.insert("base_url".into(), server.base_url().into());
+    options.insert("poll_secs".into(), 3600u64.into());
+    options.insert("socket_mode".into(), true.into());
+    let secrets = one_place_sdk::InMemorySecretStore::default();
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    secrets.set("slack-acme", "app_token", "xapp-test").unwrap();
+    let ctx = PluginContext {
+        instance: "slack-acme".into(),
+        options: Options::from_map(options),
+        secrets: one_place_sdk::ScopedSecretStore::new(Arc::new(secrets), "slack-acme"),
+        http: reqwest::Client::new(),
+        loopback: Default::default(),
+        cursor: Default::default(),
+    };
+
+    let plugin = Arc::new(SlackPlugin::with_socket_connector(connector));
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    // Backfill first (no auth prompts: both secrets preloaded).
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_some(), "backfill stages");
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => break,
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    let read_model = |needle: &str| {
+        ingestor
+            .store()
+            .page(&PageQuery {
+                limit: 100,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .find(|r| r.native_id.contains(needle))
+    };
+
+    // A duplicate of the backfilled parent (ts == watermark): dropped.
+    env_tx
+        .send(events_envelope(
+            "e-dup",
+            serde_json::json!({
+                "type": "message",
+                "channel": "C1",
+                "user": "U1",
+                "text": "can you look at MR !482?",
+                "ts": "1712345678.000100",
+                "thread_ts": "1712345678.000100"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    // A live mention, newer than the watermark: lands unread + attention.
+    env_tx
+        .send(events_envelope(
+            "e1",
+            serde_json::json!({
+                "type": "message",
+                "channel": "C1",
+                "user": "U1",
+                "text": "<@U0> hotfix needed in billing",
+                "ts": "1712450000.000900"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no socket batch");
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        let batch = match output {
+            PluginOutput::Batch(batch) => batch,
+            _ => continue,
+        };
+        assert!(batch.snapshot_id.is_none(), "socket batch is incremental");
+        let report = ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+        if report.changed > 0 {
+            break;
+        }
+    }
+    let hotfix = read_model("1712450000.000900").expect("live message landed");
+    assert!(hotfix.unread(), "socket arrivals are unread");
+    assert!(hotfix.attention, "mention needs you");
+    assert_eq!(hotfix.kind, one_place_sdk::EventKind::Mention);
+
+    // Deletion of the live message: explicit removal.
+    env_tx
+        .send(events_envelope(
+            "e2",
+            serde_json::json!({
+                "type": "message",
+                "subtype": "message_deleted",
+                "channel": "C1",
+                "deleted_ts": "1712450000.000900"
+            }),
+        ))
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no removal batch");
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        if let PluginOutput::Batch(batch) = output {
+            ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            if read_model("1712450000.000900").is_none() {
+                break;
+            }
+        }
+    }
+
+    // Refresh: the safety-net poll must not re-deliver the socket
+    // message (watermark advanced) nor the deleted one.
+    control_tx.send(ControlMsg::Refresh).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no refresh poll");
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        if let PluginOutput::Batch(batch) = output {
+            if !batch.items.is_empty() {
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            break;
+        }
+    }
+    assert!(
+        read_model("1712450000.000900").is_none(),
+        "deleted message stays deleted after poll"
+    );
+
+    // Every envelope got an ack.
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+    let acked = acks.lock().unwrap();
+    assert!(
+        acked.iter().any(|a| a.contains("e-dup")),
+        "duplicates are still acked: {acked:?}"
+    );
+    assert!(acked.iter().any(|a| a.contains("e1")));
+    assert!(acked.iter().any(|a| a.contains("e2")));
 }

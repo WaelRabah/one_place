@@ -1,6 +1,5 @@
-//! Slack plugin, part one (ADR 0002): Web API enumeration, backfill and
-//! identity cache. Socket Mode (the live layer) lands in step 13 on top
-//! of this file.
+//! Slack plugin (ADR 0002 + 0004): Web API backfill, identity cache,
+//! and Socket Mode as the live layer.
 //!
 //! Sync shape:
 //!
@@ -24,6 +23,7 @@
 //! users: { "<id>": name } }`.
 
 pub mod model;
+pub mod socket;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -41,15 +41,48 @@ use model::{AuthTest, RawChannel, RawMember, RawMessage, SlackOptions};
 const TOKEN_KEY: &str = "token";
 const HISTORY_PAGE: usize = 200;
 
-pub struct SlackPlugin;
+/// The Slack plugin. Construct with [`SlackPlugin::new`] (or `default`);
+/// tests inject an in-memory Socket Mode transport with
+/// [`SlackPlugin::with_socket_connector`].
+pub struct SlackPlugin {
+    /// Builds the Socket Mode transport for a wss URL; `None` dials the
+    /// real websocket. Test injection only.
+    socket_connector: Option<socket::SocketConnector>,
+}
+
+impl SlackPlugin {
+    pub fn new() -> Self {
+        Self {
+            socket_connector: None,
+        }
+    }
+
+    /// Run against a fake Socket Mode transport instead of a real
+    /// websocket. The connector receives the wss URL
+    /// `apps.connections.open` returned.
+    #[doc(hidden)]
+    pub fn with_socket_connector(connector: socket::SocketConnector) -> Self {
+        Self {
+            socket_connector: Some(connector),
+        }
+    }
+}
+
+impl Default for SlackPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Per-run state reused across syncs: identities and auth info.
-struct SlackState {
+pub(crate) struct SlackState {
     identities: HashMap<String, String>,
     own_user_id: String,
     team_url: String,
+    /// Channel metadata cache, warmed by every poll so Socket Mode
+    /// events can map names/DM counterparts.
+    channels: HashMap<String, model::RawChannel>,
 }
-
 #[async_trait::async_trait]
 impl SourcePlugin for SlackPlugin {
     fn manifest(&self) -> Manifest {
@@ -143,7 +176,36 @@ impl SourcePlugin for SlackPlugin {
         .await
         .ok();
 
-        // --- Steady state: delta polls + refreshes. -------------------
+        // --- Steady state. -------------------------------------------
+        if options.socket_mode {
+            let app_token = socket::obtain_app_token(&ctx, &mut control, &out).await?;
+            if app_token.is_empty() {
+                // Shutdown arrived during the prompt.
+                return Ok(());
+            }
+            out.send(PluginOutput::Status {
+                instance: ctx.instance.clone(),
+                status: one_place_sdk::SourceStatus::with_detail(
+                    SyncState::Healthy,
+                    "socket mode live",
+                ),
+            })
+            .await
+            .ok();
+            return socket::run_socket_mode(
+                &ctx,
+                &token,
+                &app_token,
+                &options,
+                &mut state,
+                &mut cursor,
+                &mut control,
+                &out,
+                self.socket_connector.clone(),
+            )
+            .await;
+        }
+
         let poll = Duration::from_secs(options.poll_secs.max(20));
         loop {
             tokio::select! {
@@ -182,7 +244,7 @@ impl SourcePlugin for SlackPlugin {
     }
 }
 
-async fn report_error(
+pub(crate) async fn report_error(
     ctx: &PluginContext,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
     error: &PluginError,
@@ -245,6 +307,7 @@ async fn bootstrap(
         identities,
         own_user_id: auth.user_id,
         team_url: auth.url,
+        channels: HashMap::new(),
     })
 }
 
@@ -261,6 +324,8 @@ async fn backfill_snapshot(
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
 ) -> Result<(), PluginError> {
     let channels = enumerate_channels(ctx, &options.base_url, token, options).await?;
+    // Keep the channel cache warm for Socket Mode event mapping.
+    state.channels = channels.iter().map(|c| (c.id.clone(), c.clone())).collect();
     let api_base = options.base_url.clone();
 
     for channel in &channels {
@@ -322,7 +387,7 @@ async fn backfill_snapshot(
 
 /// Steady state: per-channel deltas since the watermark. New messages
 /// arrive unread.
-async fn poll_incremental(
+pub(crate) async fn poll_incremental(
     ctx: &PluginContext,
     token: &str,
     state: &mut SlackState,
@@ -331,6 +396,8 @@ async fn poll_incremental(
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
 ) -> Result<(), PluginError> {
     let channels = enumerate_channels(ctx, &options.base_url, token, options).await?;
+    // Keep the channel cache warm for Socket Mode event mapping.
+    state.channels = channels.iter().map(|c| (c.id.clone(), c.clone())).collect();
     let api_base = options.base_url.clone();
     for channel in &channels {
         let watermark = cursor

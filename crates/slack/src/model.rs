@@ -52,6 +52,10 @@ pub struct RawMessage {
     pub bot_id: Option<String>,
     #[serde(default)]
     pub subtype: Option<String>,
+    /// Socket Mode events carry it on the message itself (`im`,
+    /// `channel`, `mpim`).
+    #[serde(default)]
+    pub channel_type: Option<String>,
 }
 
 /// One element of `GET /api/users.list`.
@@ -108,6 +112,11 @@ pub struct SlackOptions {
     /// Users cached per identity refresh; default 1000.
     #[serde(default = "default_max_users")]
     pub max_users: usize,
+    /// Run Socket Mode (live websocket) alongside the Web API poll;
+    /// requires an app-level token (xapp-…) in the keychain under
+    /// `app_token`. Default false.
+    #[serde(default)]
+    pub socket_mode: bool,
 }
 
 fn default_base_url() -> String {
@@ -133,6 +142,7 @@ impl Default for SlackOptions {
             poll_secs: default_poll_secs(),
             max_channels: default_max_channels(),
             max_users: default_max_users(),
+            socket_mode: false,
         }
     }
 }
@@ -255,6 +265,7 @@ mod tests {
             reply_count: 0,
             bot_id: None,
             subtype: None,
+            channel_type: None,
         }
     }
 
