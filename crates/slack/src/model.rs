@@ -112,6 +112,16 @@ pub struct SlackOptions {
     /// Users cached per identity refresh; default 1000.
     #[serde(default = "default_max_users")]
     pub max_users: usize,
+    /// Cap on messages fetched per channel during the initial backfill
+    /// (default 1000). The backfill pages `conversations.history` by 200
+    /// until this budget is exhausted or the channel's history runs out;
+    /// the per-channel watermark is then the newest ts actually fetched,
+    /// so anything older is simply not backfilled (accounting balances:
+    /// later deltas resume from that watermark). Delta polls are *not*
+    /// bounded by this — they page until the watermark is caught up.
+    /// Values are clamped to `1..=10_000` at use (see `history_limit()`).
+    #[serde(default = "default_history_limit")]
+    pub history_limit: usize,
     /// Run Socket Mode (live websocket) alongside the Web API poll;
     /// requires an app-level token (xapp-…) in the keychain under
     /// `app_token`. Default false.
@@ -135,6 +145,10 @@ fn default_max_users() -> usize {
     1000
 }
 
+fn default_history_limit() -> usize {
+    1000
+}
+
 impl Default for SlackOptions {
     fn default() -> Self {
         Self {
@@ -142,8 +156,18 @@ impl Default for SlackOptions {
             poll_secs: default_poll_secs(),
             max_channels: default_max_channels(),
             max_users: default_max_users(),
+            history_limit: default_history_limit(),
             socket_mode: false,
         }
+    }
+}
+
+impl SlackOptions {
+    /// The effective backfill budget per channel: the configured
+    /// `history_limit` clamped to `1..=10_000`, so a zero/typo value can
+    /// neither disable backfill silently nor page without bound.
+    pub fn history_limit(&self) -> usize {
+        self.history_limit.clamp(1, 10_000)
     }
 }
 

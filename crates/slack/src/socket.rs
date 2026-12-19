@@ -13,8 +13,13 @@
 //! Watermark interplay: socket events map through the same
 //! [`crate::model::map_message`] as poll results, arrive *unread*,
 //! and advance the same per-channel watermarks — so a message seen by
-//! the socket is never re-delivered by the safety-net poll (and vice
-//! versa: ts <= watermark is dropped as a duplicate).
+//! the socket is never re-delivered by the safety-net poll. The
+//! watermark never *gates* delivery, though: an out-of-order event
+//! older than the watermark may still be unseen (a socket gap, a
+//! slow channel), so plain messages are emitted and the store's
+//! `native_id` upsert is the dedupe guard (identical content is a
+//! no-op there). Edits (`message_changed`) upsert the same `native_id`
+//! with the new body.
 //!
 //! The websocket itself is behind the [`SocketTransport`] trait so
 //! integration tests inject an in-memory fake instead of standing up a
@@ -303,9 +308,19 @@ pub(crate) async fn handle_event(
         "message" => {
             let subtype = event.get("subtype").and_then(|s| s.as_str());
             match subtype {
-                // Edits and tombstones: the poll refreshes content, and
-                // deletions become explicit removals.
-                Some("message_changed") => Ok(()),
+                // Edit: `event.message` carries the edited message with
+                // the same ts; `event.previous_message` the old body.
+                // Emit the new body under the same native_id so the
+                // store upserts it (never gated by the watermark).
+                Some("message_changed") => {
+                    let Some(edited) = event.get("message") else {
+                        return Ok(());
+                    };
+                    let Some(raw) = decode_message(edited) else {
+                        return Ok(());
+                    };
+                    emit_edit(ctx, state, cursor, channel_id, &raw, out).await
+                }
                 Some("message_deleted") => {
                     let Some(deleted_ts) = event.get("deleted_ts").and_then(|t| t.as_str()) else {
                         return Ok(());
@@ -346,8 +361,14 @@ fn decode_message(event: &serde_json::Value) -> Option<RawMessage> {
     Some(raw)
 }
 
-/// One live message: synthesize (or look up) its channel, dedupe
-/// against the watermark, emit unread, advance the watermark.
+/// One live message: synthesize (or look up) its channel, emit unread,
+/// advance the watermark (monotonically). The watermark does *not*
+/// gate delivery: an out-of-order message older than the watermark may
+/// still be unseen, so it is kept — the store dedupes by `native_id`
+/// (an identical re-send there is a no-op). To avoid spending a batch
+/// on a byte-identical re-delivery we track the `native_id`s this live
+/// layer already emitted this run; an exact repeat is suppressed by
+/// identity, never by `ts <= watermark`.
 async fn emit_message(
     ctx: &PluginContext,
     state: &mut SlackState,
@@ -356,13 +377,14 @@ async fn emit_message(
     raw: &RawMessage,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
 ) -> Result<(), PluginError> {
-    let watermark_key = format!("channels.{channel_id}.latest");
-    let watermark = cursor.get_f64(&watermark_key).unwrap_or(0.0);
     let Some(ts) = model::ts_to_f64(&raw.ts) else {
         return Ok(());
     };
-    if ts <= watermark {
-        // The safety-net poll already delivered this one.
+    let native_id = format!("{channel_id}:{}", raw.ts);
+    if !state.seen_socket_ids.insert(native_id) {
+        // Exact repeat already emitted by this socket session. The
+        // store would no-op it anyway; just keep the watermark honest.
+        advance_watermark(cursor, channel_id, ts);
         return Ok(());
     }
 
@@ -376,7 +398,7 @@ async fn emit_message(
         &state.team_url,
         true,
     );
-    cursor.set(&watermark_key, ts);
+    advance_watermark(cursor, channel_id, ts);
     let batch = SyncBatch::new(
         ctx.instance.clone(),
         None,
@@ -387,6 +409,63 @@ async fn emit_message(
     .map_err(|e| PluginError::Config(e.to_string()))?;
     out.send(PluginOutput::Batch(batch)).await.ok();
     Ok(())
+}
+
+/// One edited message (`message_changed`): emit the updated item with
+/// the *same* `native_id` (the message ts) and the new body so the
+/// store upserts it. Edits arrive marked read (`source_unread = false`)
+/// — they are not new arrivals; the only unread-raising effect is the
+/// store's version bump when the body differs, which is the correct
+/// "content changed, look again" signal. Never suppressed by the
+/// watermark or the seen-set.
+async fn emit_edit(
+    ctx: &PluginContext,
+    state: &mut SlackState,
+    cursor: &mut Cursor,
+    channel_id: &str,
+    raw: &RawMessage,
+    out: &tokio::sync::mpsc::Sender<PluginOutput>,
+) -> Result<(), PluginError> {
+    let Some(ts) = model::ts_to_f64(&raw.ts) else {
+        return Ok(());
+    };
+    // An edit proves the message exists locally; remember it so a later
+    // plain re-delivery of the pre-edit body cannot resurrect stale
+    // content over the edited body.
+    state
+        .seen_socket_ids
+        .insert(format!("{channel_id}:{}", raw.ts));
+    let channel = synthesize_channel(state, channel_id, raw);
+    let item = model::map_message(
+        &ctx.instance,
+        &channel,
+        raw,
+        &state.identities,
+        &state.own_user_id,
+        &state.team_url,
+        false,
+    );
+    advance_watermark(cursor, channel_id, ts);
+    let batch = SyncBatch::new(
+        ctx.instance.clone(),
+        None,
+        vec![item],
+        Vec::new(),
+        Some(cursor.clone()),
+    )
+    .map_err(|e| PluginError::Config(e.to_string()))?;
+    out.send(PluginOutput::Batch(batch)).await.ok();
+    Ok(())
+}
+
+/// Advance a channel watermark monotonically to `ts` (never backwards:
+/// an out-of-order older message must not rewind the poll position).
+fn advance_watermark(cursor: &mut Cursor, channel_id: &str, ts: f64) {
+    let key = format!("channels.{channel_id}.latest");
+    let current = cursor.get_f64(&key).unwrap_or(0.0);
+    if ts > current {
+        cursor.set(&key, ts);
+    }
 }
 
 /// Channel metadata for a socket event: from the poll's channel cache

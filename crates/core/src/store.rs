@@ -14,7 +14,10 @@ use one_place_sdk::{SyncState, MAX_BATCH_ITEMS};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// Applied migrations, in order. `include_str!` pins each at build time.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_conversations.sql")),
+];
 
 const SERVICE_SUBDIR: &str = "one-place";
 const DB_FILE: &str = "one-place.sqlite3";
@@ -45,6 +48,12 @@ pub struct ItemRow {
     pub url: Option<String>,
     pub thread_id: Option<String>,
     pub thread_order: Option<i64>,
+    /// Conversation this item belongs to (`None` for legacy rows and
+    /// providers that don't set one).
+    pub conversation_id: Option<String>,
+    /// Human-readable conversation name (e.g. `#eng`), when the
+    /// provider supplied one.
+    pub context_label: Option<String>,
     /// Host-assigned read-state counter. Unread iff
     /// `version > read_below_version`.
     pub version: i64,
@@ -76,11 +85,29 @@ impl From<&ItemRow> for Item {
             url: row.url.clone(),
             thread_id: row.thread_id.clone(),
             thread_order: row.thread_order,
+            conversation_id: row.conversation_id.clone(),
+            context_label: row.context_label.clone(),
             occurred_at: row.occurred_at,
             source_unread: row.source_unread,
             attention: row.attention,
         }
     }
+}
+
+/// One conversation's roll-up for the conversation list: unread and
+/// attention counts over its (non-dismissed) items, its latest activity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    /// `context_label` when any item in the conversation carries one,
+    /// else the `conversation_id` itself.
+    pub label: String,
+    /// Items with `version > read_below_version`.
+    pub unread: i64,
+    /// Items flagged `attention` (same non-dismissed scope as `unread`).
+    pub attention: i64,
+    /// `MAX(occurred_at)` over the conversation's items (RFC3339 UTC).
+    pub latest_ts: String,
 }
 
 /// Keyset position: (occurred_at, instance, native_id). The next page
@@ -101,7 +128,8 @@ pub struct ItemDiff {
     pub key: ItemKey,
     pub existed: bool,
     /// All content columns equal (kind, actor, title, body, url, thread
-    /// grouping, occurred_at, source_unread, attention).
+    /// grouping, conversation grouping, occurred_at, source_unread,
+    /// attention).
     pub content_changed: bool,
     pub prior_version: i64,
     /// The provider previously reported this item unread and now reports
@@ -226,8 +254,8 @@ pub fn from_rfc3339(s: &str) -> Result<DateTime<Utc>> {
 
 const ITEM_SELECT: &str =
     "i.instance, i.native_id, i.kind, i.actor, i.title_md, i.body_md, i.url, \
-     i.thread_id, i.thread_order, i.version, i.source_unread, i.attention, \
-     i.occurred_at, i.first_seen_at";
+     i.thread_id, i.thread_order, i.conversation_id, i.context_label, \
+     i.version, i.source_unread, i.attention, i.occurred_at, i.first_seen_at";
 
 const TRIAGE_SELECT: &str = "t.read_below_version, t.dismissed_at";
 
@@ -259,6 +287,8 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         url: row.get("url")?,
         thread_id: row.get("thread_id")?,
         thread_order: row.get("thread_order")?,
+        conversation_id: row.get("conversation_id")?,
+        context_label: row.get("context_label")?,
         version: row.get("version")?,
         source_unread: row.get::<_, i64>("source_unread")? != 0,
         attention: row.get::<_, i64>("attention")? != 0,
@@ -323,6 +353,8 @@ pub fn diff_item(tx: &Transaction, item: &Item) -> Result<ItemDiff> {
         || prev.url != item.url
         || prev.thread_id != item.thread_id
         || prev.thread_order != item.thread_order
+        || prev.conversation_id != item.conversation_id
+        || prev.context_label != item.context_label
         || prev.occurred_at != norm_ts(item.occurred_at)
         || prev.source_unread != item.source_unread
         || prev.attention != item.attention;
@@ -349,11 +381,12 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
     let occurred_at = norm_ts(item.occurred_at);
     tx.execute(
         "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md, url,
-                            thread_id, thread_order, version, source_unread, attention,
+                            thread_id, thread_order, conversation_id, context_label,
+                            version, source_unread, attention,
                             occurred_at, first_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                  COALESCE((SELECT first_seen_at FROM items
-                            WHERE instance = ?1 AND native_id = ?2), ?14))
+                            WHERE instance = ?1 AND native_id = ?2), ?16))
          ON CONFLICT (instance, native_id) DO UPDATE SET
            kind = excluded.kind,
            actor = excluded.actor,
@@ -362,6 +395,8 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
            url = excluded.url,
            thread_id = excluded.thread_id,
            thread_order = excluded.thread_order,
+           conversation_id = excluded.conversation_id,
+           context_label = excluded.context_label,
            version = excluded.version,
            source_unread = excluded.source_unread,
            attention = excluded.attention,
@@ -376,6 +411,8 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
             item.url,
             item.thread_id,
             item.thread_order,
+            item.conversation_id,
+            item.context_label,
             version,
             item.source_unread,
             item.attention,
@@ -623,6 +660,9 @@ pub struct PageQuery {
     /// disabled source's history stays reachable by name.
     pub enabled_instances: Option<Vec<String>>,
     pub kind: Option<EventKind>,
+    /// Only items in this conversation (`conversation_id = ?`). `None`
+    /// (the default) does not filter by conversation.
+    pub conversation_id: Option<String>,
     /// Only items with `version > read_below_version`.
     pub unread_only: bool,
     /// Only items needing the user.
@@ -715,6 +755,10 @@ impl Store {
                     &query.enabled_instances,
                 );
             }
+            if let Some(conversation_id) = &query.conversation_id {
+                sql.push_str(" AND i.conversation_id = ?");
+                params.push(Box::new(conversation_id.clone()));
+            }
             if query.unread_only {
                 sql.push_str(" AND i.version > COALESCE(t.read_below_version, 0)");
             }
@@ -778,22 +822,79 @@ impl Store {
         })
     }
 
-    /// An item and everything in its thread. If the item carries a
-    /// `thread_id`, the group is everything sharing it (plus the parent,
-    /// whose `native_id` equals the thread id by convention); a standalone
-    /// item is just itself.
+    /// Conversation roll-ups for every conversation that has items,
+    /// optionally restricted to one source instance (`source` is the
+    /// items' `instance`). Grouped by `conversation_id` over rows where
+    /// it is NOT NULL, ordered by latest activity first. Unread/attention
+    /// counts match `counts()` semantics: dismissed items are excluded
+    /// from both counts (a conversation whose items are all dismissed
+    /// therefore drops out entirely). `label` is any non-NULL
+    /// `context_label` in the group, falling back to the conversation id.
+    pub fn conversations(&self, source: Option<&str>) -> Result<Vec<ConversationSummary>> {
+        self.with_read(|conn| {
+            // `i.instance = COALESCE(?1, i.instance)`: the same optional-
+            // filter idiom `counts()` uses, one prepared statement.
+            let sql = "SELECT i.conversation_id,
+                              MAX(i.context_label) AS label,
+                              COUNT(*) AS total,
+                              SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
+                              COALESCE(SUM(i.attention), 0) AS attention,
+                              MAX(i.occurred_at) AS latest_ts
+                       FROM items i
+                       LEFT JOIN triage t
+                              ON t.instance = i.instance AND t.native_id = i.native_id
+                       WHERE i.conversation_id IS NOT NULL
+                         AND t.dismissed_at IS NULL
+                         AND i.instance = COALESCE(?1, i.instance)
+                       GROUP BY i.conversation_id
+                       ORDER BY latest_ts DESC, i.conversation_id ASC";
+            let mut stmt = conn.prepare(sql)?;
+            let param: Option<String> = source.map(str::to_owned);
+            let mut summaries = Vec::new();
+            let mut rows = stmt.query(rusqlite::params![param])?;
+            while let Some(row) = rows.next()? {
+                let conversation_id: String = row.get(0)?;
+                let label: Option<String> = row.get(1)?;
+                let unread: i64 = row.get(3)?;
+                let attention: i64 = row.get(4)?;
+                let latest_ts: String = row.get(5)?;
+                summaries.push(ConversationSummary {
+                    label: label.unwrap_or_else(|| conversation_id.clone()),
+                    conversation_id,
+                    unread,
+                    attention,
+                    latest_ts,
+                });
+            }
+            Ok(summaries)
+        })
+    }
+
+    /// An item and everything in its thread. The thread id is the item's
+    /// own `thread_id`, or its `native_id` when `thread_id` IS NULL —
+    /// socket-arrived parents carry no `thread_id` (their replies do),
+    /// so a parent looked up by its `native_id` must still find the
+    /// replies grouped under it. The group is every item sharing that
+    /// effective thread id, plus the parent row itself
+    /// (`native_id = thread_id`, matched even when the parent's own
+    /// `thread_id` IS NULL); a standalone item returns just itself.
+    /// Order preserves thread order: the parent first, then the rest by
+    /// timestamp ascending.
     pub fn thread_for(&self, instance: &str, native_id: &str) -> Result<Vec<ItemRow>> {
         self.with_read(|conn| {
-            let thread_id: Option<Option<String>> = conn
+            let row: Option<Option<String>> = conn
                 .query_row(
                     "SELECT thread_id FROM items WHERE instance = ?1 AND native_id = ?2",
                     rusqlite::params![instance, native_id],
                     |row| row.get(0),
                 )
                 .optional()?;
-            let Some(maybe_thread) = thread_id else {
+            let Some(maybe_thread) = row else {
                 return Ok(Vec::new());
             };
+            // Effective thread id: the item's thread_id, else its own
+            // native_id (socket-arrived parent case).
+            let thread_id = maybe_thread.unwrap_or_else(|| native_id.to_owned());
             let sql = format!(
                 "SELECT {ITEM_SELECT}, {TRIAGE_SELECT}
                  FROM items i
@@ -801,10 +902,12 @@ impl Store {
                         ON t.instance = i.instance AND t.native_id = i.native_id
                  WHERE i.instance = ?1
                    AND (i.native_id = ?2
-                        OR (i.thread_id IS NOT NULL AND i.thread_id = COALESCE(?3, ?2)))
-                 ORDER BY i.occurred_at ASC"
+                        OR i.thread_id = ?3
+                        OR i.native_id = ?3)
+                 ORDER BY CASE WHEN i.native_id = ?3 THEN 0 ELSE 1 END,
+                          i.thread_order ASC, i.occurred_at ASC, i.native_id ASC"
             );
-            query_rows(conn, &sql, &[&instance, &native_id, &maybe_thread])
+            query_rows(conn, &sql, &[&instance, &native_id, &thread_id])
         })
     }
 
@@ -924,6 +1027,46 @@ impl Store {
                  ON CONFLICT (instance, native_id) DO UPDATE SET
                    read_below_version = MAX(read_below_version, ?3)",
                 rusqlite::params![key.instance, key.native_id, version],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Mark a whole thread read in ONE transaction: the item at `key`
+    /// plus every reply sharing its effective thread id (its own
+    /// `thread_id`, or its `native_id` when that is NULL — the
+    /// socket-arrived parent case), including the parent row
+    /// (`native_id = thread_id`) even when the parent's `thread_id` IS
+    /// NULL. A standalone item marks just itself. Marking a missing item
+    /// is a silent no-op.
+    pub fn mark_thread_read(&self, key: &ItemKey) -> Result<()> {
+        self.with_tx(|tx| {
+            let thread_id: Option<String> = tx
+                .query_row(
+                    "SELECT COALESCE(thread_id, native_id) FROM items
+                     WHERE instance = ?1 AND native_id = ?2",
+                    rusqlite::params![key.instance, key.native_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(Error::Sqlite)?;
+            let Some(thread_id) = thread_id else {
+                return Ok(());
+            };
+            // One upsert-select marks root + replies atomically; the
+            // MAX() guard mirrors mark_read so a later-version row can
+            // never be clobbered below its existing cutoff.
+            tx.execute(
+                "INSERT INTO triage (instance, native_id, read_below_version)
+                 SELECT i.instance, i.native_id, i.version
+                 FROM items i
+                 WHERE i.instance = ?1
+                   AND (i.native_id = ?2
+                        OR i.thread_id = ?3
+                        OR i.native_id = ?3)
+                 ON CONFLICT (instance, native_id) DO UPDATE SET
+                   read_below_version = MAX(read_below_version, excluded.read_below_version)",
+                rusqlite::params![key.instance, key.native_id, thread_id],
             )?;
             Ok(())
         })
@@ -1533,5 +1676,363 @@ mod tests {
 
         let none = store.search("pipeline", &Some(vec![]), 5).unwrap();
         assert!(none.is_empty(), "all-disabled search is empty");
+    }
+
+    fn migration_0002_applies_on_pre_0002_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("legacy.sqlite3");
+
+        // Build a DB exactly as migration 0001 left it: schema_migrations
+        // holds only version 1, items has no conversation columns, and a
+        // legacy row predates the columns.
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 )",
+            )
+            .expect("bootstrap");
+            conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+                .expect("0001");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at)
+                 VALUES (1, '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("record 0001");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md,
+                                    occurred_at, first_seen_at)
+                 VALUES ('slack', 'old1', 'message', 'Wael', 'legacy title', 'body',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("legacy row");
+        }
+
+        // Reopening through the store applies 0002 on top.
+        let store = Store::open(Some(&path)).expect("open applies migration");
+        let row = store
+            .get_item("slack", "old1")
+            .expect("get")
+            .expect("row survives");
+        assert_eq!(row.title_md, "legacy title");
+        assert_eq!(
+            row.conversation_id, None,
+            "legacy rows keep NULL conversation"
+        );
+        assert_eq!(row.context_label, None);
+
+        // New conversation-tagged writes round-trip through the new columns.
+        let mut it = item("slack", "new1", "fresh");
+        it.conversation_id = Some("C1".into());
+        it.context_label = Some("#eng".into());
+        write(&store, &it, 1);
+        let row2 = store
+            .get_item("slack", "new1")
+            .expect("get")
+            .expect("new row");
+        assert_eq!(row2.conversation_id.as_deref(), Some("C1"));
+        assert_eq!(row2.context_label.as_deref(), Some("#eng"));
+
+        // Unfiltered pages still see legacy rows; the conversation scope
+        // only groups the tagged ones.
+        let page = store
+            .page(&PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("page");
+        assert_eq!(page.len(), 2);
+        let convs = store.conversations(None).expect("conversations");
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].conversation_id, "C1");
+        assert_eq!(convs[0].label, "#eng");
+
+        // Re-running migrations stays a no-op (idempotent).
+        store.run_migrations().expect("re-run");
+        let n: i64 = store
+            .with_read(|c| {
+                c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                    .map_err(Error::Sqlite)
+            })
+            .expect("count");
+        assert_eq!(n, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn page_conversation_filter() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        for (i, (native, conv)) in [
+            ("a", Some("C1")),
+            ("b", Some("C1")),
+            ("c", Some("C2")),
+            ("d", None),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut it = item("slack", native, "t");
+            it.occurred_at = base + chrono::Duration::minutes(i as i64 * 10);
+            it.conversation_id = conv.map(str::to_owned);
+            it.context_label = conv.map(|_| "#eng".to_owned());
+            write(&store, &it, 1);
+        }
+
+        let only_c1 = store
+            .page(&PageQuery {
+                conversation_id: Some("C1".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("page C1");
+        assert_eq!(
+            only_c1
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "newest first within the conversation"
+        );
+
+        let unknown = store
+            .page(&PageQuery {
+                conversation_id: Some("nope".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("page unknown");
+        assert!(unknown.is_empty());
+
+        // Default (None) is unfiltered: legacy NULL rows included.
+        let all = store
+            .page(&PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("page all");
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn conversations_aggregate_unread_attention_and_order() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        let at = |mins: i64| base + chrono::Duration::minutes(mins);
+
+        // C-eng (slack): m1 attention+unread, m2 read below, m3
+        // attention+unread, m4 dismissed (must not inflate counts/latest).
+        let mut m1 = item("slack", "C-eng:m1", "t");
+        m1.conversation_id = Some("C-eng".into());
+        m1.context_label = Some("#eng".into());
+        m1.attention = true;
+        m1.occurred_at = at(0);
+        write(&store, &m1, 1);
+
+        let mut m2 = item("slack", "C-eng:m2", "t");
+        m2.conversation_id = Some("C-eng".into());
+        m2.context_label = Some("#eng".into());
+        m2.occurred_at = at(10);
+        write(&store, &m2, 1);
+        store.mark_read(&ItemKey::new("slack", "C-eng:m2")).unwrap();
+
+        let mut m3 = item("slack", "C-eng:m3", "t");
+        m3.conversation_id = Some("C-eng".into());
+        m3.context_label = Some("#eng".into());
+        m3.attention = true;
+        m3.occurred_at = at(20);
+        write(&store, &m3, 1);
+
+        let mut m4 = item("slack", "C-eng:m4", "t");
+        m4.conversation_id = Some("C-eng".into());
+        m4.context_label = Some("#eng".into());
+        m4.attention = true;
+        m4.occurred_at = at(35);
+        write(&store, &m4, 1);
+        store.dismiss(&ItemKey::new("slack", "C-eng:m4")).unwrap();
+
+        // D-dm (slack): latest overall (+30m), no label -> falls back to id.
+        let mut d1 = item("slack", "D-dm:d1", "t");
+        d1.conversation_id = Some("D-dm".into());
+        d1.attention = true;
+        d1.occurred_at = at(30);
+        write(&store, &d1, 1);
+
+        // C-other (gitlab): +15m, labelled, plain unread.
+        let mut g1 = item("gl", "C-other:g1", "t");
+        g1.conversation_id = Some("C-other".into());
+        g1.context_label = Some("@review".into());
+        g1.occurred_at = at(15);
+        write(&store, &g1, 1);
+
+        // Legacy NULL-conversation row, newest of all: never grouped.
+        let mut legacy = item("slack", "legacy", "t");
+        legacy.occurred_at = at(40);
+        write(&store, &legacy, 1);
+
+        let all = store.conversations(None).expect("conversations");
+        assert_eq!(all.len(), 3, "legacy NULL row excluded");
+        // Latest activity first: D-dm (+30m) > C-eng (+20m; the dismissed
+        // +35m row does not count) > C-other (+15m).
+        assert_eq!(
+            all.iter()
+                .map(|c| c.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["D-dm", "C-eng", "C-other"]
+        );
+        assert_eq!(all[0].label, "D-dm", "no label anywhere -> id fallback");
+        assert_eq!(all[0].unread, 1);
+        assert_eq!(all[0].attention, 1);
+        assert_eq!(all[1].label, "#eng");
+        assert_eq!(all[1].unread, 2, "m1 + m3; m2 read, m4 dismissed");
+        assert_eq!(all[1].attention, 2, "m1 + m3; dismissed m4 excluded");
+        assert_eq!(all[1].latest_ts, to_rfc3339(at(20)));
+        assert_eq!(all[2].label, "@review");
+        assert_eq!(all[2].unread, 1);
+        assert_eq!(all[2].attention, 0);
+
+        // Source restriction scopes the grouping to one instance.
+        let slack_only = store.conversations(Some("slack")).expect("slack convs");
+        assert_eq!(
+            slack_only
+                .iter()
+                .map(|c| c.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["D-dm", "C-eng"]
+        );
+        let gl_only = store.conversations(Some("gl")).expect("gl convs");
+        assert_eq!(gl_only.len(), 1);
+        assert_eq!(gl_only[0].conversation_id, "C-other");
+        assert!(store.conversations(Some("nope")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn thread_for_includes_socket_arrived_parent() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(1);
+
+        // Socket-arrived parent: thread_id IS NULL, native_id is its own ts.
+        let mut parent = item("slack", "C1:1000", "question");
+        parent.thread_id = None;
+        parent.thread_order = Some(1000);
+        parent.occurred_at = base;
+        write(&store, &parent, 1);
+
+        // Replies carry thread_id = "C1:1000". thread_order runs opposite
+        // to occurred_at on purpose: parent-first, then thread_order.
+        let mut late = item("slack", "C1:1001", "written first, ts later");
+        late.thread_id = Some("C1:1000".into());
+        late.thread_order = Some(1002);
+        late.occurred_at = base + chrono::Duration::minutes(2);
+        write(&store, &late, 1);
+
+        let mut early = item("slack", "C1:1002", "ts earlier, order first");
+        early.thread_id = Some("C1:1000".into());
+        early.thread_order = Some(1001);
+        early.occurred_at = base + chrono::Duration::minutes(1);
+        write(&store, &early, 1);
+
+        // An unrelated standalone item in the same instance.
+        let mut solo = item("slack", "C1:2000", "elsewhere");
+        solo.thread_id = None;
+        solo.occurred_at = base + chrono::Duration::minutes(3);
+        write(&store, &solo, 1);
+
+        // Looked up by the parent's native_id (thread_id NULL on the row):
+        // the parent itself must lead, followed by replies in thread
+        // order even though the parent matched no thread_id predicate.
+        let thread = store.thread_for("slack", "C1:1000").expect("thread");
+        assert_eq!(
+            thread
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C1:1000", "C1:1002", "C1:1001"]
+        );
+        assert!(
+            thread[0].thread_id.is_none(),
+            "parent row kept despite NULL thread_id"
+        );
+
+        // The same group is reachable from a reply.
+        let from_reply = store.thread_for("slack", "C1:1001").expect("thread");
+        assert_eq!(
+            from_reply
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C1:1000", "C1:1002", "C1:1001"]
+        );
+
+        // Standalone items still return just themselves.
+        let solo_thread = store.thread_for("slack", "C1:2000").expect("solo");
+        assert_eq!(solo_thread.len(), 1);
+        assert_eq!(solo_thread[0].native_id, "C1:2000");
+    }
+
+    #[test]
+    fn mark_thread_read_marks_whole_thread_atomically() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(1);
+
+        let mut parent = item("slack", "C1:1000", "question");
+        parent.thread_id = None; // socket-arrived parent
+        parent.occurred_at = base;
+        write(&store, &parent, 1);
+
+        let mut r1 = item("slack", "C1:1001", "a1");
+        r1.thread_id = Some("C1:1000".into());
+        r1.occurred_at = base + chrono::Duration::minutes(1);
+        write(&store, &r1, 1);
+
+        let mut r2 = item("slack", "C1:1002", "a2");
+        r2.thread_id = Some("C1:1000".into());
+        r2.occurred_at = base + chrono::Duration::minutes(2);
+        write(&store, &r2, 1);
+
+        let mut solo = item("slack", "C1:2000", "elsewhere");
+        solo.thread_id = None;
+        solo.occurred_at = base + chrono::Duration::minutes(3);
+        write(&store, &solo, 1);
+
+        // From the socket parent's key: root + both replies read, solo not.
+        store
+            .mark_thread_read(&ItemKey::new("slack", "C1:1000"))
+            .expect("mark thread");
+        for native in ["C1:1000", "C1:1001", "C1:1002"] {
+            let row = store.get_item("slack", native).unwrap().unwrap();
+            assert!(!row.unread(), "{native} read");
+        }
+        assert!(store
+            .get_item("slack", "C1:2000")
+            .unwrap()
+            .unwrap()
+            .unread());
+
+        // Re-unread one reply, then mark from that reply's key: the whole
+        // thread (including the NULL-thread_id parent) goes read again.
+        store
+            .mark_unread(&ItemKey::new("slack", "C1:1002"))
+            .unwrap();
+        assert!(store
+            .get_item("slack", "C1:1002")
+            .unwrap()
+            .unwrap()
+            .unread());
+        store
+            .mark_thread_read(&ItemKey::new("slack", "C1:1002"))
+            .expect("mark from reply");
+        for native in ["C1:1000", "C1:1001", "C1:1002"] {
+            let row = store.get_item("slack", native).unwrap().unwrap();
+            assert!(!row.unread(), "{native} read again");
+        }
+
+        // Missing items are a silent no-op, like mark_read's successors.
+        store
+            .mark_thread_read(&ItemKey::new("slack", "nope"))
+            .expect("missing is a no-op");
     }
 }

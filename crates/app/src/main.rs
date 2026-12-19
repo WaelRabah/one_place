@@ -300,6 +300,7 @@ impl App {
             instance: self.source.clone(),
             enabled_instances: self.enabled_instance_filter(),
             kind: self.kind_filter,
+            conversation_id: None,
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,

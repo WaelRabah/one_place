@@ -123,6 +123,17 @@ pub struct Item {
     pub thread_id: Option<String>,
     /// Provider-native ordering inside a thread (Slack `ts`, reply index).
     pub thread_order: Option<i64>,
+    /// The conversation (channel, DM, mail thread, …) this item belongs
+    /// to, where the provider exposes one. `None` means the item is not
+    /// part of any conversation grouping; legacy rows and providers that
+    /// don't set it keep working (stored JSON without the field
+    /// deserializes to `None` via `#[serde(default)]`).
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    /// Human-readable label for `conversation_id` (e.g. `#eng`), shown
+    /// wherever the conversation is named. `None` falls back to the id.
+    #[serde(default)]
+    pub context_label: Option<String>,
     /// When the event happened at the provider.
     pub occurred_at: DateTime<Utc>,
     /// The provider currently reports this item as unread *there*
@@ -144,6 +155,8 @@ impl Item {
             url: None,
             thread_id: None,
             thread_order: None,
+            conversation_id: None,
+            context_label: None,
             occurred_at: Utc::now(),
             source_unread: false,
             attention: false,
@@ -171,6 +184,55 @@ mod tests {
     fn event_kind_labels_are_stable() {
         assert_eq!(EventKind::Mention.label(), "mention");
         assert_eq!(EventKind::Ci.label(), "ci");
+    }
+
+    #[test]
+    fn item_defaults_conversation_fields_to_none() {
+        let item = Item::new(ItemKey::new("slack", "1"), EventKind::Message);
+        assert_eq!(item.conversation_id, None);
+        assert_eq!(item.context_label, None);
+    }
+
+    #[test]
+    fn item_deserializes_without_conversation_fields() {
+        // Pre-0002 stored JSON: no conversation_id/context_label keys.
+        // Back-compat: both default to None instead of failing.
+        let json = r#"{
+            "key": {"instance": "slack", "native_id": "1"},
+            "kind": "message",
+            "actor": "Wael",
+            "title": "hi",
+            "body": {"Plain": "hello"},
+            "url": null,
+            "thread_id": null,
+            "thread_order": null,
+            "occurred_at": "2026-12-19T01:00:00.000Z",
+            "source_unread": true,
+            "attention": false
+        }"#;
+        let item: Item = serde_json::from_str(json).expect("legacy JSON");
+        assert_eq!(item.conversation_id, None);
+        assert_eq!(item.context_label, None);
+        assert_eq!(item.actor, "Wael");
+    }
+
+    #[test]
+    fn item_serializes_conversation_fields() {
+        let mut item = Item::new(ItemKey::new("slack-acme", "C1:1"), EventKind::Message);
+        item.conversation_id = Some("C1".into());
+        item.context_label = Some("#eng".into());
+        let json = serde_json::to_value(&item).expect("serialize");
+        assert_eq!(
+            json.get("conversation_id").and_then(|v| v.as_str()),
+            Some("C1")
+        );
+        assert_eq!(
+            json.get("context_label").and_then(|v| v.as_str()),
+            Some("#eng")
+        );
+        let back: Item = serde_json::from_value(json).expect("roundtrip");
+        assert_eq!(back.conversation_id.as_deref(), Some("C1"));
+        assert_eq!(back.context_label.as_deref(), Some("#eng"));
     }
 
     #[test]

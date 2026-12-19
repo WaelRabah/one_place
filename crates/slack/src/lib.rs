@@ -39,7 +39,13 @@ use one_place_sdk::{
 use model::{AuthTest, RawChannel, RawMember, RawMessage, SlackOptions};
 
 const TOKEN_KEY: &str = "token";
+/// `conversations.history` page size requested on every page.
 const HISTORY_PAGE: usize = 200;
+/// Hard cap on items in any single emitted [`SyncBatch`]. The SDK accepts
+/// up to `MAX_BATCH_ITEMS` (500); we emit at most 400 so a batch cannot
+/// approach the SDK limit (callers may append removals etc.), and the
+/// cursor is committed only with the final chunk of a poll.
+const MAX_SENT_ITEMS: usize = 400;
 
 /// The Slack plugin. Construct with [`SlackPlugin::new`] (or `default`);
 /// tests inject an in-memory Socket Mode transport with
@@ -82,6 +88,13 @@ pub(crate) struct SlackState {
     /// Channel metadata cache, warmed by every poll so Socket Mode
     /// events can map names/DM counterparts.
     channels: HashMap<String, model::RawChannel>,
+    /// Socket Mode `native_id`s (`channel:ts`) already emitted by the live
+    /// layer this run. The store dedupes by `native_id` too (an upsert is
+    /// a no-op for identical content), so this only avoids re-sending
+    /// identical content — the watermark must never gate delivery, since
+    /// out-of-order older messages can be unseen (see socket.rs). Edits
+    /// (`message_changed`) bypass this set: same id, new body.
+    seen_socket_ids: std::collections::HashSet<String>,
 }
 #[async_trait::async_trait]
 impl SourcePlugin for SlackPlugin {
@@ -308,12 +321,17 @@ async fn bootstrap(
         own_user_id: auth.user_id,
         team_url: auth.url,
         channels: HashMap::new(),
+        seen_socket_ids: std::collections::HashSet::new(),
     })
 }
 
 /// First full sync: enumerate conversations, fetch each channel's recent
 /// history (arriving read), expand thread parents, stage everything
-/// under one snapshot.
+/// under one snapshot. The per-channel budget is
+/// [`SlackOptions::history_limit`] (clamped); history is paged by 200
+/// until the budget is spent or the channel is exhausted. The cursor
+/// mutated here is committed only by `SnapshotDone` (see `run`), never
+/// by a staged batch.
 async fn backfill_snapshot(
     ctx: &PluginContext,
     token: &str,
@@ -327,57 +345,56 @@ async fn backfill_snapshot(
     // Keep the channel cache warm for Socket Mode event mapping.
     state.channels = channels.iter().map(|c| (c.id.clone(), c.clone())).collect();
     let api_base = options.base_url.clone();
+    let budget = options.history_limit();
 
     for channel in &channels {
-        let messages: Vec<RawMessage> = slack_get_list(
-            ctx,
-            &api_base,
-            token,
-            "conversations.history",
-            "messages",
-            HISTORY_PAGE,
-            &[("channel", channel.id.as_str()), ("limit", "200")],
-        )
-        .await
-        .or_else(|e| {
-            tracing::warn!(channel = %channel.id, error = %e, "history failed");
-            Ok(Vec::new())
-        })?;
+        let fetched = fetch_channel_history(ctx, &api_base, token, &channel.id, None, budget).await;
+        let messages = &fetched.messages;
 
-        emit_channel_page(ctx, state, channel, &messages, snapshot_id, out).await?;
+        emit_channel_page(ctx, state, channel, messages, snapshot_id, out).await?;
 
-        // Watermark per channel: the newest ts we actually saw (better
-        // than wall-now — it cannot skip messages that landed between
-        // the last item and the sync moment). Everything fetched arrived
-        // as read history; later deltas fetch strictly after it.
-        let newest = messages
-            .iter()
-            .filter_map(|m| model::ts_to_f64(&m.ts))
-            .fold(-1.0, f64::max);
-        let watermark = if newest < 0.0 {
-            chrono::Utc::now().timestamp() as f64
-        } else {
-            newest
-        };
-        cursor.set(&format!("channels.{}.latest", channel.id), watermark);
+        // Watermark per channel: the newest ts fetched this sync.
+        // Sound when paging exhausted the channel OR stopped at the
+        // `history_limit` budget (deliberately fetched only the newest
+        // N — everything older is simply not backfilled, and later
+        // deltas resume from this watermark). Unsound on an error
+        // truncation: the fetched set is the newest prefix and the
+        // unfetched older tail would be skipped forever, so we set no
+        // watermark (the next run retries the backfill). Everything
+        // fetched arrived as read history.
+        if fetched.complete() {
+            let watermark = match newest_ts(messages) {
+                Some(newest) => newest,
+                None => chrono::Utc::now().timestamp() as f64,
+            };
+            cursor.set(&format!("channels.{}.latest", channel.id), watermark);
+        } else if !messages.is_empty() {
+            tracing::warn!(
+                channel = %channel.id,
+                fetched = messages.len(),
+                "backfill paging truncated by error; watermark not set (will retry)"
+            );
+        }
 
-        // Expand threads for parents with replies (bounded).
-        for message in &messages {
+        // Expand threads for parents with replies (bounded). Replies
+        // page with the same cursor discipline, capped per parent.
+        for message in messages {
             if message.reply_count > 0 && message.thread_ts.as_deref() == Some(&message.ts) {
-                let replies: Vec<RawMessage> = slack_get_list(
+                let replies = fetch_history_pages(
                     ctx,
                     &api_base,
                     token,
-                    "conversations.replies",
-                    "messages",
-                    HISTORY_PAGE,
-                    &[
-                        ("channel", channel.id.as_str()),
-                        ("ts", message.ts.as_str()),
-                    ],
+                    &HistoryParams {
+                        method: "conversations.replies",
+                        channel_id: &channel.id,
+                        thread_ts: Some(&message.ts),
+                        oldest: None,
+                        budget: HISTORY_PAGE,
+                    },
                 )
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|_| empty_fetch())
+                .messages;
                 emit_channel_page(ctx, state, channel, &replies, snapshot_id, out).await?;
             }
         }
@@ -386,7 +403,20 @@ async fn backfill_snapshot(
 }
 
 /// Steady state: per-channel deltas since the watermark. New messages
-/// arrive unread.
+/// arrive unread. History pages by 200 until the range since the
+/// watermark is exhausted. If paging stops early (page error), the
+/// fetched messages are still emitted but the watermark does *not*
+/// move: history is newest-first, so the fetched set is the newest
+/// prefix and advancing to its max would skip the unfetched older
+/// tail forever (`HistoryEnd::Truncated` guard in the fetcher). The next
+/// poll re-fetches from the old watermark and the store dedupes by
+/// `native_id`. Only a complete fetch advances the watermark, to the
+/// max ts actually fetched. Items are emitted in chunks of at most
+/// [`MAX_SENT_ITEMS`]; the cursor rides only on the final chunk for
+/// the channel, so it commits together with the last items it
+/// describes. (Note: incremental batches commit their cursor per
+/// batch, unlike snapshot batches whose cursor lands with
+/// `SnapshotDone`.)
 pub(crate) async fn poll_incremental(
     ctx: &PluginContext,
     token: &str,
@@ -403,25 +433,18 @@ pub(crate) async fn poll_incremental(
         let watermark = cursor
             .get_f64(&format!("channels.{}.latest", channel.id))
             .unwrap_or(0.0);
-        let oldest = watermark.to_string();
-        let messages: Vec<RawMessage> = slack_get_list(
+        // No budget: page until exhausted (or a page errors — partial
+        // results are still emitted, but the watermark stays put).
+        let fetched = fetch_channel_history(
             ctx,
             &api_base,
             token,
-            "conversations.history",
-            "messages",
-            HISTORY_PAGE,
-            &[
-                ("channel", channel.id.as_str()),
-                ("oldest", oldest.as_str()),
-                ("limit", "200"),
-            ],
+            &channel.id,
+            Some(watermark),
+            usize::MAX,
         )
-        .await
-        .or_else(|e| {
-            tracing::warn!(channel = %channel.id, error = %e, "delta failed");
-            Ok(Vec::new())
-        })?;
+        .await;
+        let messages = &fetched.messages;
         if messages.is_empty() {
             continue;
         }
@@ -439,30 +462,32 @@ pub(crate) async fn poll_incremental(
                 )
             })
             .collect();
-        // Suppress the just-forwarded watermark itself (oldest is
-        // exclusive in the Slack API).
+        // Suppress anything at/below the watermark we started from
+        // (`oldest` is exclusive in the Slack API, so this is a belt-and-
+        // braces filter only).
         items.retain(|item| {
             model::ts_to_f64(item.key.native_id.split(':').nth(1).unwrap_or_default())
                 .map(|ts| ts > watermark)
                 .unwrap_or(true)
         });
         // Reply expansion for new thread parents.
-        for message in &messages {
+        for message in messages {
             if message.reply_count > 0 && message.thread_ts.as_deref() == Some(&message.ts) {
-                let replies: Vec<RawMessage> = slack_get_list(
+                let replies = fetch_history_pages(
                     ctx,
                     &api_base,
                     token,
-                    "conversations.replies",
-                    "messages",
-                    HISTORY_PAGE,
-                    &[
-                        ("channel", channel.id.as_str()),
-                        ("ts", message.ts.as_str()),
-                    ],
+                    &HistoryParams {
+                        method: "conversations.replies",
+                        channel_id: &channel.id,
+                        thread_ts: Some(&message.ts),
+                        oldest: None,
+                        budget: HISTORY_PAGE,
+                    },
                 )
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|_| empty_fetch())
+                .messages;
                 items.extend(replies.iter().map(|m| {
                     model::map_message(
                         &ctx.instance,
@@ -476,27 +501,79 @@ pub(crate) async fn poll_incremental(
                 }));
             }
         }
-        // Advance the watermark to the newest ts we actually saw.
-        let newest = messages
-            .iter()
-            .filter_map(|m| model::ts_to_f64(&m.ts))
-            .fold(watermark, f64::max);
-        cursor.set(&format!("channels.{}.latest", channel.id), newest);
-        let batch = SyncBatch::new(
-            ctx.instance.clone(),
-            None,
-            items,
-            Vec::new(),
-            Some(cursor.clone()),
-        )
-        .map_err(|e| PluginError::Config(e.to_string()))?;
-        out.send(PluginOutput::Batch(batch)).await.ok();
+        if items.is_empty() {
+            continue;
+        }
+        // Advance the watermark only on a non-truncated fetch, to the
+        // max ts actually fetched this sync — never past a message we
+        // did not fetch. (Reply expansions don't count: a reply newer
+        // than its parent could still sit below unfetched history
+        // pages, so the history max is the only safe value, and only
+        // once the range is exhausted.)
+        if fetched.complete() {
+            let newest = newest_ts(messages).unwrap_or(watermark).max(watermark);
+            cursor.set(&format!("channels.{}.latest", channel.id), newest);
+        } else {
+            tracing::warn!(
+                channel = %channel.id,
+                fetched = messages.len(),
+                "delta paging incomplete; watermark unchanged at {watermark} (will retry)"
+            );
+        }
+        emit_incremental(ctx, items, Some(cursor.clone()), out).await?;
     }
     Ok(())
 }
 
-/// Stage one channel's messages (history or replies) as a batch page.
-/// Snapshot pages carry no cursor — the watermark commits with Done.
+/// Newest ts among raw messages actually fetched, if any.
+fn newest_ts(messages: &[RawMessage]) -> Option<f64> {
+    messages
+        .iter()
+        .filter_map(|m| model::ts_to_f64(&m.ts))
+        .fold(None, |acc: Option<f64>, ts| {
+            Some(acc.map_or(ts, |a: f64| a.max(ts)))
+        })
+}
+
+/// Emit incremental items in `MAX_SENT_ITEMS` chunks. The cursor (when
+/// given) rides only on the final chunk, so it commits together with
+/// the last items it describes and cannot inflate any single batch past
+/// the cap. An empty item list still emits one cursor-only batch when a
+/// cursor is given, so watermark-only progressions are not lost.
+async fn emit_incremental(
+    ctx: &PluginContext,
+    items: Vec<Item>,
+    cursor: Option<Cursor>,
+    out: &tokio::sync::mpsc::Sender<PluginOutput>,
+) -> Result<(), PluginError> {
+    if items.is_empty() {
+        if let Some(cursor) = cursor {
+            let batch = SyncBatch::new(ctx.instance.clone(), None, items, Vec::new(), Some(cursor))
+                .map_err(|e| PluginError::Config(e.to_string()))?;
+            let _ = out.send(PluginOutput::Batch(batch)).await;
+        }
+        return Ok(());
+    }
+    let chunks: Vec<&[Item]> = items.chunks(MAX_SENT_ITEMS).collect();
+    let last = chunks.len() - 1;
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let batch_cursor = if index == last { cursor.clone() } else { None };
+        let batch = SyncBatch::new(
+            ctx.instance.clone(),
+            None,
+            chunk.to_vec(),
+            Vec::new(),
+            batch_cursor,
+        )
+        .map_err(|e| PluginError::Config(e.to_string()))?;
+        let _ = out.send(PluginOutput::Batch(batch)).await;
+    }
+    Ok(())
+}
+
+/// Stage one channel's messages (history or replies) as snapshot batch
+/// pages, chunked at [`MAX_SENT_ITEMS`]. Snapshot pages carry no cursor
+/// — the watermark commits only with `SnapshotDone`.
 async fn emit_channel_page(
     ctx: &PluginContext,
     state: &SlackState,
@@ -522,16 +599,246 @@ async fn emit_channel_page(
             )
         })
         .collect();
-    let batch = SyncBatch::new(
-        ctx.instance.clone(),
-        Some(snapshot_id.to_owned()),
-        items,
-        Vec::new(),
-        None,
-    )
-    .map_err(|e| PluginError::Config(e.to_string()))?;
-    out.send(PluginOutput::Batch(batch)).await.ok();
+    for chunk in items.chunks(MAX_SENT_ITEMS) {
+        let batch = SyncBatch::new(
+            ctx.instance.clone(),
+            Some(snapshot_id.to_owned()),
+            chunk.to_vec(),
+            Vec::new(),
+            None,
+        )
+        .map_err(|e| PluginError::Config(e.to_string()))?;
+        out.send(PluginOutput::Batch(batch)).await.ok();
+    }
     Ok(())
+}
+
+/// One page of `conversations.history` / `conversations.replies`.
+struct HistoryPage {
+    messages: Vec<RawMessage>,
+    /// `response_metadata.next_cursor`, empty when exhausted.
+    next_cursor: String,
+}
+
+/// Parameters for one paged history fetch. Bundled so the paging loops
+/// stay readable (and under clippy's argument count).
+struct HistoryParams<'a> {
+    method: &'a str,
+    channel_id: &'a str,
+    /// `conversations.replies` thread parent; `None` for history.
+    thread_ts: Option<&'a str>,
+    oldest: Option<f64>,
+    budget: usize,
+}
+
+/// Fetch one history page (`limit=200`), following Slack's cursor shape:
+/// `response_metadata.next_cursor` non-empty (with `has_more`) means
+/// another page follows.
+async fn fetch_history_page(
+    ctx: &PluginContext,
+    api_base: &str,
+    token: &str,
+    params: &HistoryParams<'_>,
+    cursor: Option<&str>,
+) -> Result<HistoryPage, PluginError> {
+    let limit = HISTORY_PAGE.to_string();
+    let oldest_str = params.oldest.map(|o| o.to_string());
+    let mut query: Vec<(&str, &str)> =
+        vec![("channel", params.channel_id), ("limit", limit.as_str())];
+    if let Some(ts) = params.thread_ts {
+        query.push(("ts", ts));
+    }
+    if let Some(oldest) = oldest_str.as_deref() {
+        query.push(("oldest", oldest));
+    }
+    if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
+        query.push(("cursor", cursor));
+    }
+    let value: serde_json::Value = slack_get(ctx, api_base, token, params.method, &query).await?;
+    if value.get("ok").and_then(|ok| ok.as_bool()) == Some(false) {
+        let error = value
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown");
+        if error == "not_authed" || error == "invalid_auth" || error == "account_inactive" {
+            return Err(PluginError::Auth(error.to_owned()));
+        }
+        return Err(PluginError::Transport(format!(
+            "{}: {error}",
+            params.method
+        )));
+    }
+    let mut messages = Vec::new();
+    if let Some(list) = value.get("messages").and_then(|l| l.as_array()) {
+        for element in list {
+            messages.push(
+                serde_json::from_value(element.clone()).map_err(|e| {
+                    PluginError::Transport(format!("{} decode: {e}", params.method))
+                })?,
+            );
+        }
+    }
+    let has_more = value
+        .get("has_more")
+        .and_then(|h| h.as_bool())
+        .unwrap_or(false);
+    let next_cursor = value
+        .pointer("/response_metadata/next_cursor")
+        .and_then(|c| c.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    // No cursor (or no more pages) means exhausted, whatever has_more says.
+    let next_cursor = if !has_more {
+        String::new()
+    } else {
+        next_cursor
+    };
+    Ok(HistoryPage {
+        messages,
+        next_cursor,
+    })
+}
+
+/// How a history fetch ended. This distinction is what makes watermark
+/// advancement sound: history is newest-first, so the fetched set is
+/// the *newest* prefix. When paging ran to the channel's end
+/// (`Exhausted`) or stopped because the `oldest` bound left nothing
+/// newer (`OldestReached`), the whole relevant range was seen and
+/// `watermark = max fetched ts` is sound. A *budget* stop
+/// (`history_limit`) deliberately fetched only the newest N: the
+/// watermark at the max fetched ts is exactly right too (everything
+/// older is simply not backfilled — see `SlackOptions::history_limit`).
+/// But an *error* stop (`Truncated`) leaves an unfetched older tail
+/// that sits *below* the fetched max: advancing there would skip it
+/// forever, so the watermark must not move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryEnd {
+    Exhausted,
+    OldestReached,
+    BudgetReached,
+    Truncated,
+}
+
+/// Fetched messages plus how paging ended (see [`HistoryEnd`]).
+struct HistoryFetch {
+    messages: Vec<RawMessage>,
+    end: HistoryEnd,
+}
+
+impl HistoryFetch {
+    fn complete(&self) -> bool {
+        !matches!(self.end, HistoryEnd::Truncated)
+    }
+}
+
+fn empty_fetch() -> HistoryFetch {
+    HistoryFetch {
+        messages: Vec::new(),
+        end: HistoryEnd::Truncated,
+    }
+}
+
+/// Page `conversations.history` / `conversations.replies` (200 per page)
+/// following `cursor` / `response_metadata.next_cursor` + `has_more`
+/// until exhausted, the `oldest` bound is reached (history returns
+/// newest-first, so once a page's oldest message is at/below the bound
+/// no older page can contain anything newer), or `budget` messages have
+/// been fetched. On a mid-paging failure the messages fetched so far are
+/// returned with `end = Truncated` — they are still emitted, but
+/// callers must leave the watermark where it was so the unfetched older
+/// remainder is retried next sync rather than skipped. Auth failures
+/// propagate when nothing was fetched yet.
+async fn fetch_history_pages(
+    ctx: &PluginContext,
+    api_base: &str,
+    token: &str,
+    params: &HistoryParams<'_>,
+) -> Result<HistoryFetch, PluginError> {
+    let mut out: Vec<RawMessage> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut end = HistoryEnd::Truncated;
+    loop {
+        if out.len() >= params.budget {
+            end = HistoryEnd::BudgetReached;
+            break;
+        }
+        match fetch_history_page(ctx, api_base, token, params, cursor.as_deref()).await {
+            Ok(page) => {
+                let exhausted = page.next_cursor.is_empty();
+                let reached_oldest = params.oldest.is_some_and(|bound| {
+                    page.messages
+                        .iter()
+                        .filter_map(|m| model::ts_to_f64(&m.ts))
+                        .all(|ts| ts <= bound)
+                });
+                out.extend(page.messages);
+                if exhausted {
+                    end = HistoryEnd::Exhausted;
+                    break;
+                }
+                if reached_oldest {
+                    end = HistoryEnd::OldestReached;
+                    break;
+                }
+                cursor = Some(page.next_cursor);
+            }
+            Err(PluginError::Auth(e)) => {
+                if out.is_empty() {
+                    return Err(PluginError::Auth(e));
+                }
+                tracing::warn!(
+                    channel = %params.channel_id,
+                    fetched = out.len(),
+                    error = %e,
+                    "history paging stopped early (auth); keeping fetched messages, watermark unchanged"
+                );
+                break;
+            }
+            Err(e) => {
+                if out.is_empty() {
+                    // Nothing fetched yet: behave like the old single-page
+                    // callers (warn + empty) rather than failing the sync.
+                    tracing::warn!(channel = %params.channel_id, error = %e, "history failed");
+                    break;
+                }
+                tracing::warn!(
+                    channel = %params.channel_id,
+                    fetched = out.len(),
+                    error = %e,
+                    "history paging stopped early; keeping fetched messages (watermark unchanged)"
+                );
+                break;
+            }
+        }
+    }
+    if out.len() > params.budget && params.budget != usize::MAX {
+        out.truncate(params.budget);
+    }
+    Ok(HistoryFetch { messages: out, end })
+}
+
+/// `conversations.history` for one channel: paged by 200 from `oldest`
+/// (inclusive bound handled by the caller filter) up to `budget`
+/// messages. Partial results on mid-paging failure still return what
+/// was fetched (`end = Truncated`); see [`fetch_history_pages`].
+async fn fetch_channel_history(
+    ctx: &PluginContext,
+    api_base: &str,
+    token: &str,
+    channel_id: &str,
+    oldest: Option<f64>,
+    budget: usize,
+) -> HistoryFetch {
+    let params = HistoryParams {
+        method: "conversations.history",
+        channel_id,
+        thread_ts: None,
+        oldest,
+        budget,
+    };
+    fetch_history_pages(ctx, api_base, token, &params)
+        .await
+        .unwrap_or_else(|_| empty_fetch())
 }
 
 /// Enumerate conversations: DMs and MPIMs first, then channels,

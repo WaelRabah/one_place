@@ -4,10 +4,11 @@
 //! with thread expansion, watermarks, then a delta poll where new
 //! messages arrive unread.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use one_place_core::ingestor::Ingestor;
@@ -16,14 +17,34 @@ use one_place_sdk::auth::{Options, PluginContext};
 use one_place_sdk::{AuthAnswer, ControlMsg, PluginOutput, SecretStore, SourcePlugin};
 use one_place_slack::SlackPlugin;
 
+/// Per-test fake state. The default fixtures reproduce the original
+/// FakeSlack behaviour; tests can override `channels` with paginated
+/// histories and inject a failure on the Nth history page for one
+/// channel (1-based: `fail_on_page = Some(2)` serves page 1, then errors
+/// on page 2). `page_requests` records `(channel, limit, had_cursor)`.
+#[derive(Clone, Default)]
+struct FakeConfig {
+    channels: HashMap<String, Vec<serde_json::Value>>,
+    fail_on_page: Option<usize>,
+    fail_channel: Option<String>,
+    /// Mutable switch for the failure injection (heal mid-test).
+    fail_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    page_requests: Arc<Mutex<Vec<(String, usize, bool)>>>,
+}
+
 struct FakeSlack {
     listener: TcpListener,
+    config: FakeConfig,
 }
 
 impl FakeSlack {
     fn spawn() -> Arc<Self> {
+        Self::spawn_with(FakeConfig::default())
+    }
+
+    fn spawn_with(config: FakeConfig) -> Arc<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = Arc::new(Self { listener });
+        let server = Arc::new(Self { listener, config });
         let task_server = Arc::clone(&server);
         std::thread::spawn(move || task_server.serve());
         server
@@ -36,7 +57,7 @@ impl FakeSlack {
     fn serve(&self) {
         for stream in self.listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 8192];
             let Ok(n) = stream.read(&mut buf) else {
                 continue;
             };
@@ -50,13 +71,7 @@ impl FakeSlack {
 
             let path_query = first_line.split(' ').nth(1).unwrap_or_default();
             let (path, query) = path_query.split_once('?').unwrap_or((path_query, ""));
-            let params: Vec<(String, String)> = query
-                .split('&')
-                .filter_map(|kv| {
-                    kv.split_once('=')
-                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                })
-                .collect();
+            let params: Vec<(String, String)> = url_decode_query(query).unwrap_or_default();
             let param = |name: &str| {
                 params
                     .iter()
@@ -66,6 +81,8 @@ impl FakeSlack {
             let types = param("types").unwrap_or_default();
             let channel = param("channel");
             let oldest = param("oldest");
+            let cursor = param("cursor");
+            let limit: usize = param("limit").and_then(|l| l.parse().ok()).unwrap_or(200);
 
             let (status, body) = self.respond(
                 authorized,
@@ -73,6 +90,8 @@ impl FakeSlack {
                 &types,
                 channel.as_deref(),
                 oldest.as_deref(),
+                cursor.as_deref(),
+                limit,
                 NEW_MESSAGE.load(Ordering::SeqCst),
             );
             let response = format!(
@@ -92,6 +111,8 @@ impl FakeSlack {
         types: &str,
         channel: Option<&str>,
         oldest: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
         new_message: bool,
     ) -> (&'static str, String) {
         if !authorized {
@@ -132,9 +153,45 @@ impl FakeSlack {
             ),
             "/api/conversations.history" => {
                 let Some(channel) = channel else { return ("400", "[]".into()) };
-                let watermark = oldest.and_then(|o| o.parse::<f64>().ok()).unwrap_or(0.0);
+                self.config
+                    .page_requests
+                    .lock()
+                    .unwrap()
+                    .push((channel.to_owned(), limit, cursor.is_some()));
+                // Failure injection: error on the Nth page (1-based) for
+                // the configured channel. Page numbering is derived from
+                // the cursor offset, so page 1 (no cursor) always serves.
+                let offset = cursor
+                    .and_then(|c| c.parse::<usize>().ok())
+                    .unwrap_or(0);
+                // Pages are 1-based in request order: no cursor = page 1;
+                // cursor = "200" (offset 200, limit 200) = page 2, etc.
+                // (Offset-based page numbers keep fail injection stable
+                // when an earlier partial poll consumed page 1 only.)
+                let page_no = if offset == 0 { 1 } else { offset / limit.max(1) + 1 };
+                let fail_armed = self
+                    .config
+                    .fail_enabled
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::SeqCst))
+                    .unwrap_or(true);
+                if fail_armed
+                    && self.config.fail_on_page == Some(page_no)
+                    && self
+                        .config
+                        .fail_channel
+                        .as_deref()
+                        .is_none_or(|c| c == channel)
+                {
+                    return (
+                        "200 OK",
+                        r#"{"ok":false,"error":"internal_error"}"#.into(),
+                    );
+                }
                 let mut messages: Vec<serde_json::Value> = Vec::new();
-                if channel == "C1" {
+                if let Some(custom) = self.config.channels.get(channel) {
+                    messages = custom.clone();
+                } else if channel == "C1" {
                     messages.push(serde_json::json!({
                         "ts": "1712345678.000100",
                         "text": "can you look at MR !482?",
@@ -163,15 +220,38 @@ impl FakeSlack {
                         }));
                     }
                 }
-                // The delta filter (oldest is what we passed).
-                let filtered: Vec<serde_json::Value> = messages
+                // Delta filter (oldest), newest-first, then paginate by
+                // cursor (offset) + limit, Slack-style.
+                let watermark = oldest.and_then(|o| o.parse::<f64>().ok()).unwrap_or(0.0);
+                let mut filtered: Vec<serde_json::Value> = messages
                     .into_iter()
                     .filter(|m| {
                         let ts: f64 = m["ts"].as_str().unwrap().parse().unwrap();
                         ts > watermark
                     })
                     .collect();
-                ("200 OK", serde_json::json!({ "ok": true, "messages": filtered }).to_string())
+                filtered.sort_by(|a, b| {
+                    let ta: f64 = a["ts"].as_str().unwrap().parse().unwrap();
+                    let tb: f64 = b["ts"].as_str().unwrap().parse().unwrap();
+                    tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let total = filtered.len();
+                let start = offset.min(total);
+                let take = limit.max(1);
+                let end = (start + take).min(total);
+                let page: Vec<serde_json::Value> = filtered[start..end].to_vec();
+                let has_more = end < total;
+                let next_cursor = if has_more { end.to_string() } else { String::new() };
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": true,
+                        "messages": page,
+                        "has_more": has_more,
+                        "response_metadata": { "next_cursor": next_cursor }
+                    })
+                    .to_string(),
+                )
             }
             "/api/conversations.replies" => (
                 "200 OK",
@@ -185,7 +265,131 @@ impl FakeSlack {
     }
 }
 
+/// Minimal percent-decoding for the fake's query strings (cursors in
+/// these tests are plain offsets; real Slack cursors are opaque).
+fn url_decode_query(query: &str) -> Option<Vec<(String, String)>> {
+    Some(
+        query
+            .split('&')
+            .filter_map(|kv| {
+                kv.split_once('=')
+                    .map(|(k, v)| (percent_decode(k), percent_decode(&v.replace('+', " "))))
+            })
+            .collect(),
+    )
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 static NEW_MESSAGE: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------------------
+// Shared test plumbing
+// ---------------------------------------------------------------------------
+
+fn make_ctx(
+    instance: &str,
+    base_url: &str,
+    extra_options: Vec<(&str, serde_json::Value)>,
+    cursor: one_place_sdk::Cursor,
+    secrets: Arc<dyn one_place_sdk::SecretStore>,
+) -> PluginContext {
+    let mut options = serde_json::Map::new();
+    options.insert("base_url".into(), base_url.into());
+    options.insert("poll_secs".into(), 3600u64.into());
+    for (key, value) in extra_options {
+        options.insert(key.into(), value);
+    }
+    PluginContext {
+        instance: instance.to_owned(),
+        options: Options::from_map(options),
+        secrets: one_place_sdk::ScopedSecretStore::new(secrets, instance),
+        http: reqwest::Client::new(),
+        loopback: Default::default(),
+        cursor,
+    }
+}
+
+fn msg(ts: &str, text: &str, user: &str) -> serde_json::Value {
+    serde_json::json!({ "ts": ts, "text": text, "user": user })
+}
+
+/// Deterministic DM fixture for the bulk tests: exactly one message,
+/// independent of the shared `NEW_MESSAGE` flag the legacy tests flip
+/// (which otherwise races under parallel test execution).
+fn dm_fixture() -> Vec<serde_json::Value> {
+    vec![msg("1712345999.000300", "vendor quote attached", "U77")]
+}
+
+/// `n` messages with ts `base + i` (seconds), newest-first would be the
+/// reverse; the fake sorts newest-first itself. Returns (messages,
+/// max_ts).
+fn bulk_messages(base: f64, n: usize) -> (Vec<serde_json::Value>, f64) {
+    let messages: Vec<serde_json::Value> = (0..n)
+        .map(|i| {
+            msg(
+                &format!("{:.6}", base + i as f64),
+                &format!("bulk {i}"),
+                "U1",
+            )
+        })
+        .collect();
+    (messages, base + (n.saturating_sub(1)) as f64)
+}
+
+fn store_page(ingestor: &Ingestor, limit: u32) -> Vec<one_place_core::store::ItemRow> {
+    ingestor
+        .store()
+        .page(&PageQuery {
+            limit,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+async fn wait_for_batch(
+    out_rx: &mut tokio::sync::mpsc::Receiver<PluginOutput>,
+    timeout: Duration,
+) -> one_place_sdk::SyncBatch {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no batch within timeout"
+        );
+        // Always wait for the full remaining budget (never a fixed 2s
+        // slice), so slow parallel CI cannot starve the recv.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let output = tokio::time::timeout(remaining.max(Duration::from_secs(1)), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        if let PluginOutput::Batch(batch) = output {
+            return batch;
+        }
+    }
+}
+
+fn cursor_latest(cursor: &one_place_sdk::Cursor, channel: &str) -> Option<f64> {
+    cursor.get_f64(&format!("channels.{channel}.latest"))
+}
 
 #[tokio::test]
 async fn backfill_snapshot_then_delta_arrives_unread() {
@@ -465,8 +669,12 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
             .into_iter()
             .find(|r| r.native_id.contains(needle))
     };
+    let store_count = |ingestor: &Ingestor| ingestor.store().counts(None, &None).unwrap().total;
 
-    // A duplicate of the backfilled parent (ts == watermark): dropped.
+    // A re-delivery of the backfilled parent (same native_id): its
+    // content is identical, so the store no-ops it (and the socket
+    // seen-set suppresses a batch). The watermark never gates this —
+    // see socket tests (d)/(e) for older-but-unseen and edited cases.
     env_tx
         .send(events_envelope(
             "e-dup",
@@ -497,10 +705,12 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
         .await
         .unwrap();
 
+    let baseline = store_count(&ingestor);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         assert!(std::time::Instant::now() < deadline, "no socket batch");
-        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let output = tokio::time::timeout(remaining.max(Duration::from_millis(200)), out_rx.recv())
             .await
             .expect("output within timeout")
             .expect("channel open");
@@ -510,7 +720,10 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
         };
         assert!(batch.snapshot_id.is_none(), "socket batch is incremental");
         let report = ingestor.handle(PluginOutput::Batch(batch)).unwrap();
-        if report.changed > 0 {
+        // Ignore the dup re-delivery batch (or its absence): wait until
+        // the live message actually landed (count grew by one).
+        if store_count(&ingestor) == baseline + 1 && read_model("1712450000.000900").is_some() {
+            let _ = report;
             break;
         }
     }
@@ -535,7 +748,8 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         assert!(std::time::Instant::now() < deadline, "no removal batch");
-        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let output = tokio::time::timeout(remaining.max(Duration::from_millis(200)), out_rx.recv())
             .await
             .expect("output within timeout")
             .expect("channel open");
@@ -553,7 +767,8 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         assert!(std::time::Instant::now() < deadline, "no refresh poll");
-        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let output = tokio::time::timeout(remaining.max(Duration::from_millis(200)), out_rx.recv())
             .await
             .expect("output within timeout")
             .expect("channel open");
@@ -582,4 +797,602 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
     );
     assert!(acked.iter().any(|a| a.contains("e1")));
     assert!(acked.iter().any(|a| a.contains("e2")));
+}
+
+// ---------------------------------------------------------------------------
+// Sync correctness (S1a): paginated history, honest watermarks, batch cap,
+// socket edits + out-of-order retention.
+// ---------------------------------------------------------------------------
+
+/// (a) Delta with >200 new messages paginates with zero loss and the
+/// watermark lands exactly on the max fetched ts.
+#[tokio::test]
+async fn delta_paginates_beyond_200_with_zero_loss_and_watermark_at_max() {
+    NEW_MESSAGE.store(false, Ordering::SeqCst);
+    // 450 messages: page 1 (200 newest), page 2 (200), page 3 (50).
+    let base = 1_712_400_000.0;
+    let (bulk, max_ts) = bulk_messages(base, 450);
+    let min_ts = base;
+    let mut config = FakeConfig::default();
+    config.channels.insert("C1".into(), bulk);
+    config.channels.insert("D1".into(), dm_fixture());
+    let requests = Arc::clone(&config.page_requests);
+    let server = FakeSlack::spawn_with(config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // Start from a watermark BELOW everything: this poll is a delta that
+    // must page through all 450.
+    let mut start_cursor = one_place_sdk::Cursor::new();
+    start_cursor.set("channels.C1.latest", min_ts - 1.0);
+    // Identity cache warm so bootstrap skips users.list (already handled
+    // by the fake either way).
+    start_cursor.set("users.U1", "priya".to_owned());
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        start_cursor,
+        secrets.clone(),
+    );
+    // Preload the token so there is no auth prompt.
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+
+    let plugin = Arc::new(SlackPlugin::new());
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    // Poll is incremental (channels present in cursor): collect C1
+    // batches until we have all 450 items (chunks of ≤400: 400 + 50).
+    // (D1's delta batch may interleave; it is drained and ignored for
+    // the C1 accounting but still applied.)
+    let mut received: Vec<one_place_sdk::item::Item> = Vec::new();
+    let mut batch_sizes: Vec<usize> = Vec::new();
+    let mut cursor_commits = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while received.len() < 450 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {} of 450 before deadline",
+            received.len()
+        );
+        let batch = wait_for_batch(&mut out_rx, Duration::from_secs(2)).await;
+        assert!(
+            batch.items.len() <= 400,
+            "batch over cap: {}",
+            batch.items.len()
+        );
+        if batch.cursor.is_some() {
+            let cursor = batch.cursor.clone().unwrap();
+            if cursor_latest(&cursor, "C1") == Some(max_ts) {
+                cursor_commits += 1;
+            }
+        }
+        ingestor.handle(PluginOutput::Batch(batch.clone())).unwrap();
+        if batch
+            .items
+            .iter()
+            .all(|i| i.key.native_id.starts_with("C1:"))
+        {
+            batch_sizes.push(batch.items.len());
+            received.extend(batch.items);
+        }
+    }
+    assert_eq!(received.len(), 450, "zero loss across pages");
+    assert_eq!(batch_sizes, vec![400, 50], "chunked at 400");
+    assert_eq!(cursor_commits, 1, "cursor committed once, on final chunk");
+
+    let ids: HashSet<_> = received.iter().map(|i| i.key.native_id.clone()).collect();
+    assert_eq!(ids.len(), 450, "no duplicates");
+
+    // The fake saw three pages for C1, each limit=200, cursors after page 1.
+    {
+        let reqs = requests.lock().unwrap();
+        let c1: Vec<_> = reqs.iter().filter(|(ch, _, _)| ch == "C1").collect();
+        assert!(
+            c1.len() >= 3,
+            "expected ≥3 history pages, got {:?}",
+            c1.len()
+        );
+        assert!(
+            c1.iter().all(|(_, limit, _)| *limit == 200),
+            "every page requests limit=200: {:?}",
+            c1
+        );
+        assert!(
+            !c1[0].2 && c1[1].2 && c1[2].2,
+            "cursor on pages 2+: {:?}",
+            c1
+        );
+    }
+
+    // Store agrees: C1 holds every delta message (counts() is unclamped;
+    // page() itself clamps to 500 rows).
+    let total = ingestor.store().counts(None, &None).unwrap().total;
+    assert_eq!(total, 451, "450 C1 + 1 default DM delta");
+    let rows = store_page(&ingestor, 500);
+    let c1_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.native_id.starts_with("C1:"))
+        .collect();
+    assert_eq!(c1_rows.len(), 450, "store holds every delta message");
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+/// (b) A page error mid-delta must NOT advance the watermark: history
+/// is newest-first, so page 1 holds the newest 200 and its max is the
+/// global max — advancing to it would skip the unfetched older tail
+/// forever. The fetched page is still emitted, the watermark stays at
+/// its pre-poll value, and once the fake heals the next poll recovers
+/// the whole range with zero loss (store dedupes by native_id).
+/// (Contrast: a *budget* stop via `history_limit` deliberately fetches
+/// only the newest N and DOES set the watermark — see the
+/// `history_limit` doc in model.rs.)
+#[tokio::test]
+async fn delta_page_failure_leaves_watermark_at_last_fetched() {
+    NEW_MESSAGE.store(false, Ordering::SeqCst);
+    let base = 1_712_400_000.0;
+    let (bulk, max_ts) = bulk_messages(base, 450);
+    let start_wm = base - 1.0;
+    // Mutable failure flag shared with the fake so the test can heal it.
+    let fail_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut config = FakeConfig::default();
+    config.channels.insert("C1".into(), bulk);
+    config.channels.insert("D1".into(), dm_fixture());
+    config.fail_on_page = Some(2);
+    config.fail_channel = Some("C1".into());
+    config.fail_enabled = Some(Arc::clone(&fail_enabled));
+    let server = FakeSlack::spawn_with(config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let mut start_cursor = one_place_sdk::Cursor::new();
+    start_cursor.set("channels.C1.latest", start_wm);
+    start_cursor.set("users.U1", "priya".to_owned());
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        start_cursor,
+        secrets,
+    );
+
+    let plugin = Arc::new(SlackPlugin::new());
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    // First poll: page 1 (200 newest) lands, page 2 errors -> partial
+    // batch emitted, but the watermark must NOT move (it stays at
+    // start_wm). (D1's batch may arrive first; skip non-C1 batches.)
+    let mut batch = wait_for_batch(&mut out_rx, Duration::from_secs(5)).await;
+    while !batch
+        .items
+        .iter()
+        .all(|i| i.key.native_id.starts_with("C1:"))
+    {
+        ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+        batch = wait_for_batch(&mut out_rx, Duration::from_secs(5)).await;
+    }
+    ingestor.handle(PluginOutput::Batch(batch.clone())).unwrap();
+    assert_eq!(batch.items.len(), 200, "only page 1 fetched");
+    let cursor = batch.cursor.clone().expect("cursor on (only) chunk");
+    let wm = cursor_latest(&cursor, "C1").unwrap();
+    assert_eq!(wm, start_wm, "watermark unchanged after incomplete paging");
+    assert!(wm < max_ts, "watermark must not pass unfetched pages");
+
+    // Only page 1 landed in the store.
+    {
+        let rows = store_page(&ingestor, 500);
+        let c1_now = rows
+            .iter()
+            .filter(|r| r.native_id.starts_with("C1:"))
+            .count();
+        assert_eq!(c1_now, 200, "only fetched page stored");
+    }
+
+    // Heal the fake and refresh: the whole range re-fetches from the
+    // unchanged watermark; the store dedupes the 200 already present
+    // and the remaining 250 arrive — zero loss overall. (D1's
+    // re-delivery is the same native_id, deduped likewise.)
+    fail_enabled.store(false, Ordering::SeqCst);
+    control_tx.send(ControlMsg::Refresh).await.unwrap();
+    let mut healed = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "healed poll incomplete"
+        );
+        let b = wait_for_batch(&mut out_rx, Duration::from_secs(2)).await;
+        let is_c1 = b.items.iter().all(|i| i.key.native_id.starts_with("C1:"));
+        ingestor.handle(PluginOutput::Batch(b.clone())).unwrap();
+        if is_c1 {
+            healed += b.items.len();
+            if let Some(cur) = &b.cursor {
+                if b.items.len() == 50 || healed >= 450 {
+                    assert_eq!(
+                        cursor_latest(cur, "C1"),
+                        Some(max_ts),
+                        "complete fetch advances watermark to max fetched"
+                    );
+                }
+            }
+            if healed >= 450 {
+                break;
+            }
+        }
+    }
+    assert_eq!(healed, 450, "recovery re-fetched the full range");
+    // Store: exactly the 450 C1 messages (dedupe by native_id across the
+    // two polls) + the DM (its watermark was unset in the start cursor,
+    // so its single default message arrives once per poll as an upsert
+    // of the same native_id — one row).
+    let total = ingestor.store().counts(None, &None).unwrap().total;
+    assert_eq!(
+        total, 451,
+        "zero loss after heal (450 C1 + 1 DM deduplicated)"
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+/// (c) Batch cap: many messages -> every batch ≤400 (asserted via the
+/// captured PluginOutputs), cursor committed only via the final chunk
+/// (incremental here; snapshot pages carry no cursor at all), and the
+/// store count matches the emitted total.
+#[tokio::test]
+async fn emitted_batches_never_exceed_400_and_store_matches() {
+    NEW_MESSAGE.store(false, Ordering::SeqCst);
+    let base = 1_712_400_000.0;
+    let (bulk, _max_ts) = bulk_messages(base, 1000);
+    let mut config = FakeConfig::default();
+    config.channels.insert("C1".into(), bulk);
+    config.channels.insert("D1".into(), dm_fixture());
+    // Also a small DM so backfill has two channels; snapshot batches for
+    // C1 must chunk 1000 -> 400+400+200, all ≤400, none carrying a cursor.
+    let server = FakeSlack::spawn_with(config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![],
+        one_place_sdk::Cursor::new(),
+        secrets,
+    );
+
+    let plugin = Arc::new(SlackPlugin::new());
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    let mut total_items = 0usize;
+    let mut snapshot_sizes: Vec<usize> = Vec::new();
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(
+                    batch.items.len() <= 400,
+                    "batch over cap: {}",
+                    batch.items.len()
+                );
+                assert!(
+                    batch.cursor.is_none(),
+                    "snapshot pages never carry the cursor (commits at SnapshotDone)"
+                );
+                assert!(batch.snapshot_id.is_some(), "backfill stages");
+                snapshot_sizes.push(batch.items.len());
+                total_items += batch.items.len();
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => break,
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    // C1: 1000 -> 400+400+200. D1: 1 default message -> [1].
+    assert!(
+        snapshot_sizes.contains(&400),
+        "expected full 400 chunks, got {snapshot_sizes:?}"
+    );
+    assert_eq!(total_items, 1001, "1000 bulk + 1 default DM");
+
+    // counts() is unclamped (page() itself clamps to 500 rows).
+    let total = ingestor.store().counts(None, &None).unwrap().total;
+    assert_eq!(
+        total as usize, 1001,
+        "store count consistent with emitted batches"
+    );
+    let rows = store_page(&ingestor, 500);
+    let c1 = rows
+        .iter()
+        .filter(|r| r.native_id.starts_with("C1:"))
+        .count();
+    assert_eq!(
+        c1, 500,
+        "page clamps at 500 rows; counts() above is the full total"
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+struct SocketSetup {
+    control_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    env_tx: tokio::sync::mpsc::Sender<serde_json::Value>,
+    out_rx: tokio::sync::mpsc::Receiver<PluginOutput>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn socket_test_setup() -> (SocketSetup, Ingestor) {
+    let server = FakeSlack::spawn();
+    NEW_MESSAGE.store(false, Ordering::SeqCst);
+
+    let dir = tempfile::tempdir().unwrap();
+    // Leak the tempdir path's lifetime into the store path: the store
+    // file lives under it for the test's duration (tempdir drop at test
+    // end removes it). Keep the handle alive via Box::leak-friendly
+    // pattern: store the dir inside SocketSetup? Simpler: use a
+    // per-test unique path under the system temp via tempfile::tempdir
+    // and forget it — tests are short and /tmp cleanup is not asserted.
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    std::mem::forget(dir);
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let (env_tx, env_rx) = tokio::sync::mpsc::channel(16);
+    let env_rx = std::sync::Mutex::new(Some(env_rx));
+    let acks: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let acks_for_connector = Arc::clone(&acks);
+    let connector: one_place_slack::socket::SocketConnector = Arc::new(move |url| {
+        assert_eq!(url, "wss://fake.local/ws");
+        let rx = env_rx.lock().unwrap().take().expect("one connect");
+        Box::new(FakeSocket {
+            rx,
+            acks: Arc::clone(&acks_for_connector),
+        })
+    });
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(64);
+
+    let secrets: Arc<dyn one_place_sdk::SecretStore> =
+        Arc::new(one_place_sdk::InMemorySecretStore::default());
+    secrets.set("slack-acme", "token", "xoxp-test").unwrap();
+    secrets.set("slack-acme", "app_token", "xapp-test").unwrap();
+    let ctx = make_ctx(
+        "slack-acme",
+        &server.base_url(),
+        vec![("socket_mode", true.into())],
+        one_place_sdk::Cursor::new(),
+        secrets,
+    );
+
+    let plugin = Arc::new(SlackPlugin::with_socket_connector(connector));
+    let task = tokio::spawn(async move {
+        plugin
+            .run(ctx, control, out_tx)
+            .await
+            .expect("plugin run ok")
+    });
+
+    (
+        SocketSetup {
+            control_tx,
+            env_tx,
+            out_rx,
+            task,
+        },
+        ingestor,
+    )
+}
+
+async fn drain_backfill(
+    out_rx: &mut tokio::sync::mpsc::Receiver<PluginOutput>,
+    ingestor: &Ingestor,
+) {
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_some(), "backfill stages");
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => break,
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}
+
+async fn shutdown_setup(setup: SocketSetup) {
+    setup.control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), setup.task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+/// (d) Socket `message_changed` updates the body under the same
+/// native_id (store-level assertion on body_md).
+#[tokio::test]
+async fn socket_message_changed_updates_body() {
+    let (mut setup, ingestor) = socket_test_setup();
+    drain_backfill(&mut setup.out_rx, &ingestor).await;
+
+    let store = ingestor.store();
+    let before = store
+        .get_item("slack-acme", "C1:1712345678.000100")
+        .unwrap()
+        .expect("backfilled parent");
+    assert_eq!(before.body_md, "can you look at MR !482?");
+
+    // Edit envelope: subtype message_changed, event.message = edited.
+    setup
+        .env_tx
+        .send(events_envelope(
+            "e-edit",
+            serde_json::json!({
+                "type": "message",
+                "subtype": "message_changed",
+                "channel": "C1",
+                "message": {
+                    "type": "message",
+                    "user": "U1",
+                    "text": "can you look at MR !483? rebased",
+                    "ts": "1712345678.000100",
+                    "thread_ts": "1712345678.000100"
+                },
+                "previous_message": {
+                    "type": "message",
+                    "user": "U1",
+                    "text": "can you look at MR !482?",
+                    "ts": "1712345678.000100"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+
+    // Wait for the edit batch and apply it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no edit batch");
+        let batch = wait_for_batch(&mut setup.out_rx, Duration::from_secs(2)).await;
+        assert!(!batch.items.is_empty(), "edit batch carries the item");
+        ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+        let row = store
+            .get_item("slack-acme", "C1:1712345678.000100")
+            .unwrap()
+            .expect("parent still present");
+        if row.body_md.contains("!483") {
+            break;
+        }
+    }
+    let row = store
+        .get_item("slack-acme", "C1:1712345678.000100")
+        .unwrap()
+        .expect("parent present");
+    assert!(
+        row.body_md.contains("!483"),
+        "edited body stored, got {:?}",
+        row.body_md
+    );
+    assert!(
+        row.title_md.contains("!483"),
+        "title follows body first line, got {:?}",
+        row.title_md
+    );
+
+    shutdown_setup(setup).await;
+}
+
+/// (e) An out-of-order older socket message (ts below the watermark,
+/// never seen) is retained — the watermark no longer drops it.
+#[tokio::test]
+async fn socket_out_of_order_older_message_is_retained() {
+    let (mut setup, ingestor) = socket_test_setup();
+    drain_backfill(&mut setup.out_rx, &ingestor).await;
+
+    let store = ingestor.store();
+    // Watermark for C1 after backfill is 1712345678.000100 (the parent).
+    // An unseen message at 1712345600 (older) must still land.
+    assert!(
+        store
+            .get_item("slack-acme", "C1:1712345600.000900")
+            .unwrap()
+            .is_none(),
+        "precondition: unseen"
+    );
+
+    setup
+        .env_tx
+        .send(events_envelope(
+            "e-old",
+            serde_json::json!({
+                "type": "message",
+                "channel": "C1",
+                "user": "U1",
+                "text": "late arrival from a socket gap",
+                "ts": "1712345600.000900"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no out-of-order batch"
+        );
+        let batch = wait_for_batch(&mut setup.out_rx, Duration::from_secs(2)).await;
+        ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+        if store
+            .get_item("slack-acme", "C1:1712345600.000900")
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+    }
+    let row = store
+        .get_item("slack-acme", "C1:1712345600.000900")
+        .unwrap()
+        .expect("older unseen message retained");
+    assert!(row.body_md.contains("socket gap"));
+
+    shutdown_setup(setup).await;
 }
