@@ -2045,7 +2045,7 @@ mod tests {
             })
             .expect("page");
         assert_eq!(page.len(), 2);
-        let convs = store.conversations(None).expect("conversations");
+        let convs = store.conversations(None, &None).expect("conversations");
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].conversation_id, "C1");
         assert_eq!(convs[0].label, "#eng");
@@ -2264,7 +2264,7 @@ mod tests {
         legacy.occurred_at = at(40);
         write(&store, &legacy, 1);
 
-        let all = store.conversations(None).expect("conversations");
+        let all = store.conversations(None, &None).expect("conversations");
         assert_eq!(all.len(), 3, "legacy NULL row excluded");
         // Latest activity first: D-dm (+30m) > C-eng (+20m; the dismissed
         // +35m row does not count) > C-other (+15m).
@@ -2286,7 +2286,9 @@ mod tests {
         assert_eq!(all[2].attention, 0);
 
         // Source restriction scopes the grouping to one instance.
-        let slack_only = store.conversations(Some("slack")).expect("slack convs");
+        let slack_only = store
+            .conversations(Some("slack"), &None)
+            .expect("slack convs");
         assert_eq!(
             slack_only
                 .iter()
@@ -2294,10 +2296,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["D-dm", "C-eng"]
         );
-        let gl_only = store.conversations(Some("gl")).expect("gl convs");
+        let gl_only = store.conversations(Some("gl"), &None).expect("gl convs");
         assert_eq!(gl_only.len(), 1);
         assert_eq!(gl_only[0].conversation_id, "C-other");
-        assert!(store.conversations(Some("nope")).unwrap().is_empty());
+        assert!(store.conversations(Some("nope"), &None).unwrap().is_empty());
+
+        // Unified-view allowlist: unlisted instances' conversations never
+        // leak; an explicit source bypasses the allowlist either way.
+        let allowed = Some(vec!["slack".to_owned()]);
+        let allowlisted = store.conversations(None, &allowed).expect("allowlisted");
+        assert_eq!(
+            allowlisted
+                .iter()
+                .map(|c| c.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["D-dm", "C-eng"]
+        );
+        assert!(store
+            .conversations(None, &Some(Vec::new()))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .conversations(Some("gl"), &Some(Vec::new()))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

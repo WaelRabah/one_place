@@ -12,7 +12,7 @@
 
 mod theme;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use iced::futures::SinkExt;
@@ -511,6 +511,15 @@ impl App {
         )
     }
 
+    /// Drop an explicit source selection together with the folder scope
+    /// tied to it, so disabling or removing the viewed source never
+    /// leaves an invisible folder filter active in the unified view.
+    fn clear_active_source(&mut self) {
+        self.source = None;
+        self.folder_filter = None;
+        self.selected = 0;
+    }
+
     /// Flip a source's enabled flag in config. Disabling the source
     /// currently being viewed clears the selection first (like
     /// removal): the store's explicit-instance bypass would otherwise
@@ -520,9 +529,18 @@ impl App {
             return;
         };
         source.enabled = !source.enabled;
-        if !source.enabled && self.source.as_deref() == Some(instance) {
-            self.source = None;
-            self.selected = 0;
+        let disabled = !source.enabled;
+        if disabled && self.source.as_deref() == Some(instance) {
+            self.clear_active_source();
+        }
+    }
+
+    /// Remove a source from config; removing the viewed source clears
+    /// the selection and folder scope just like disabling it does.
+    fn remove_source(&mut self, instance: &str) {
+        self.config.sources.remove(instance);
+        if self.source.as_deref() == Some(instance) {
+            self.clear_active_source();
         }
     }
 
@@ -960,10 +978,7 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             return state.apply_config_changes();
         }
         Message::SettingsRemoveSource(instance) => {
-            state.config.sources.remove(&instance);
-            if state.source.as_deref() == Some(instance.as_str()) {
-                state.source = None;
-            }
+            state.remove_source(&instance);
             return state.apply_config_changes();
         }
         Message::SettingsPickPlugin(plugin) => {
@@ -1853,6 +1868,26 @@ fn rail_drawer(state: &App, t: Tokens) -> Element<'_, Message> {
         .into()
 }
 
+/// Folder chips for the rail: per-folder unread counts aggregated
+/// across the instances in scope, so two mail sources both syncing
+/// `inbox` render one chip (per_folder keys are "<instance>\0<folder>").
+fn merged_folder_chips(
+    source: Option<&str>,
+    per_folder: &BTreeMap<String, u64>,
+) -> Vec<(String, u64)> {
+    let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+    for (key, unread) in per_folder {
+        let Some((instance, folder)) = key.split_once('\0') else {
+            continue;
+        };
+        if source.is_some_and(|source| source != instance) {
+            continue;
+        }
+        *merged.entry(folder.to_owned()).or_insert(0) += *unread;
+    }
+    merged.into_iter().collect()
+}
+
 fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
     let src_row = |label: String,
                    dot: Color,
@@ -2023,24 +2058,10 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
 
     // Folder navigation appears only when some source reports folders:
     // "All folders" plus each folder with its unread count. Counts are
-    // keyed "<instance>\0<folder>"; the rail shows the folders of the
-    // selected source (or all instances when "All sources" is picked).
-    let folder_chips: Vec<(String, u64)> = state
-        .counts
-        .per_folder
-        .iter()
-        .filter_map(|(key, unread)| {
-            let (instance, folder) = key.split_once('\0')?;
-            if state
-                .source
-                .as_deref()
-                .is_some_and(|source| source != instance)
-            {
-                return None;
-            }
-            Some((folder.to_owned(), *unread))
-        })
-        .collect();
+    // keyed "<instance>\0<folder>"; the rail aggregates them by folder
+    // name for the selected source (or all enabled instances when
+    // "All sources" is picked) so shared folder names produce one chip.
+    let folder_chips = merged_folder_chips(state.source.as_deref(), &state.counts.per_folder);
     if !folder_chips.is_empty() {
         content = content
             .push(space::vertical().height(Length::Fixed(18.0)))
@@ -2933,6 +2954,7 @@ mod tests {
     fn disabling_active_source_clears_selection() {
         let mut app = bare_app();
         app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
         app.selected = 3;
         app.toggle_source_enabled("slack-acme");
         assert!(
@@ -2940,15 +2962,61 @@ mod tests {
             "flag flipped off"
         );
         assert_eq!(app.source, None, "active source cleared on disable");
+        assert_eq!(
+            app.folder_filter, None,
+            "folder scope cleared alongside the disabled source"
+        );
         assert_eq!(app.selected, 0);
 
         // Disabling a different source leaves the selection alone, and
         // re-enabling the active source keeps it selected.
         let mut app = bare_app();
         app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
         app.toggle_source_enabled("demo"); // demo starts disabled -> enable
         assert!(app.config.sources["demo"].enabled);
         assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.folder_filter.as_deref(), Some("inbox"));
+
+        // Removing the viewed source also clears its folder scope; removing
+        // another source keeps both.
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
+        app.selected = 2;
+        app.remove_source("slack-acme");
+        assert!(!app.config.sources.contains_key("slack-acme"));
+        assert_eq!(app.source, None, "active source cleared on removal");
+        assert_eq!(app.folder_filter, None, "folder scope cleared on removal");
+        assert_eq!(app.selected, 0);
+
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
+        app.remove_source("demo");
+        assert!(!app.config.sources.contains_key("demo"));
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.folder_filter.as_deref(), Some("inbox"));
+    }
+
+    #[test]
+    fn folder_chips_merge_across_instances_by_folder_name() {
+        use std::collections::BTreeMap;
+        let per_folder = BTreeMap::from([
+            ("mail-a\0inbox".to_owned(), 2),
+            ("mail-b\0inbox".to_owned(), 3),
+            ("mail-b\0sentitems".to_owned(), 1),
+            ("malformed-key".to_owned(), 9),
+        ]);
+        assert_eq!(
+            super::merged_folder_chips(None, &per_folder),
+            vec![("inbox".to_owned(), 5), ("sentitems".to_owned(), 1)]
+        );
+        assert_eq!(
+            super::merged_folder_chips(Some("mail-a"), &per_folder),
+            vec![("inbox".to_owned(), 2)]
+        );
+        assert!(super::merged_folder_chips(Some("other"), &per_folder).is_empty());
     }
 
     #[test]
