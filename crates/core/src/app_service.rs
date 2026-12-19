@@ -99,6 +99,9 @@ impl AppService {
     /// (`None` = all, `Some(list)` = those only, `Some([])` = nothing);
     /// it composes with `source` — a non-allowlisted instance's
     /// conversations never appear, even when named explicitly.
+    /// Grouping is by conversation id alone (per-instance id space),
+    /// so callers must pass `Some(source)`; see
+    /// [`Store::conversations`](crate::store::Store::conversations).
     pub fn conversations(
         &self,
         source: Option<&str>,

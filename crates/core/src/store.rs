@@ -865,15 +865,16 @@ impl Store {
     /// disabled source's conversations can never leak into the rail:
     /// with `source = None` only allowlisted instances roll up, and
     /// with `source = Some(x)` the result is empty unless `x` is
-    /// itself allowlisted. Callers in the unified view pass
-    /// `Some(enabled_instances)`, mirroring `page_query`.
+    /// itself allowlisted. Callers pass `Some(enabled_instances)`,
+    /// mirroring `page_query`.
     ///
-    /// Grouping is by `conversation_id` alone: with `source = None`
-    /// the same id from two instances would merge. That is safe today
-    /// because the only caller (the app rail / palette) passes
-    /// `Some(active_source)` in the single-source view, and
-    /// conversation ids are provider-scoped (Slack channel ids exist
-    /// in one workspace's id space). If a future caller needs an
+    /// Grouping is by `conversation_id` alone, and conversation ids
+    /// are per instance (two workspaces can share a channel id).
+    /// Callers must therefore pass `Some(source)`: with `source =
+    /// None` the same id from two instances would merge into one
+    /// roll-up, and selecting it would mix both instances' items.
+    /// The app honours this by showing no channel roll-ups at all in
+    /// the unified ("All sources") view. If a future caller needs an
     /// all-instances roll-up, group by `(instance, conversation_id)`
     /// and surface the instance.
     pub fn conversations(

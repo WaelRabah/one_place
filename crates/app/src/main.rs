@@ -355,9 +355,9 @@ impl App {
     /// instead of the store's unfiltered `None` default. Composition
     /// with an explicit source selection differs by query: `page` /
     /// `counts` bypass the allowlist when an instance is named,
-    /// while `conversations` composes — a disabled source's channels
-    /// must never appear in the rail even when it is the active
-    /// source.
+    /// while `conversations` (only queried for a selected source)
+    /// composes — a disabled source's channels must never appear in
+    /// the rail even when it is the active source.
     fn enabled_instance_filter(&self) -> Option<Vec<String>> {
         Some(self.enabled_instance_names())
     }
@@ -437,17 +437,25 @@ impl App {
         if let Ok(health) = self.app.source_health() {
             self.health = health;
         }
-        // Rail "Channels": roll-ups for the ACTIVE source (None = all
-        // enabled sources). The enabled allowlist composes with the
-        // source selection in the store, so a disabled source's
-        // conversations never leak into the unified rail (selecting
-        // one would open an empty inbox). Providers without
-        // conversation identity keep this empty, so the section never
-        // renders for them.
-        self.conversations = self
-            .app
-            .conversations(self.source.as_deref(), &self.enabled_instance_filter())
-            .unwrap_or_default();
+        // Rail "Channels": roll-ups only for a single selected
+        // source. Conversation ids live in a per-instance id space
+        // (two enabled workspaces can share a channel id), and the
+        // store groups by conversation_id alone — in the unified
+        // "All sources" view (source = None) identical ids would
+        // merge into one roll-up, and selecting it would mix both
+        // instances' items. So the channel rail hides there; it
+        // appears once one source is selected. The enabled allowlist
+        // composes with the source selection in the store, so a
+        // disabled source's conversations never leak either.
+        // Providers without conversation identity keep this empty,
+        // so the section never renders for them.
+        self.conversations = match self.source.as_deref() {
+            Some(source) => self
+                .app
+                .conversations(Some(source), &self.enabled_instance_filter())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         self.reload_detail();
         self.sync_config_toggle_state();
     }
@@ -3157,16 +3165,29 @@ mod tests {
             ))
             .unwrap();
 
-        // Unified view (source = None): the disabled source's channel
-        // must not appear in the rail roll-up — selecting it used to
-        // open an empty inbox (page_query restricts to enabled).
+        // Unified view (source = None, "All sources"): no channel
+        // roll-ups at all. Conversation ids are per instance, so a
+        // unified roll-up keyed by conversation_id alone would merge
+        // identical ids across workspaces (and a disabled source's
+        // channel would open an empty inbox). The rail only shows
+        // channels for a single selected source.
+        app.reload();
+        assert!(
+            app.conversations.is_empty(),
+            "unified view hides the channel rail: {:?}",
+            app.conversations
+        );
+
+        // Selecting the enabled source shows only its channel — the
+        // disabled source's channel (C-off) never appears.
+        app.source = Some("slack-acme".into());
         app.reload();
         let ids: Vec<&str> = app
             .conversations
             .iter()
             .map(|c| c.conversation_id.as_str())
             .collect();
-        assert_eq!(ids, vec!["C-on"], "disabled channel leaked: {ids:?}");
+        assert_eq!(ids, vec!["C-on"], "selected source's channels: {ids:?}");
 
         // Every source disabled: the rail is empty, not flooded.
         app.config
@@ -3175,6 +3196,74 @@ mod tests {
             .for_each(|s| s.enabled = false);
         app.reload();
         assert!(app.conversations.is_empty(), "all-disabled rail is empty");
+    }
+
+    #[test]
+    fn unified_view_does_not_merge_shared_conversation_ids() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        let mut app = bare_app();
+        // Two enabled workspaces sharing the SAME conversation id.
+        app.config.sources.get_mut("demo").unwrap().enabled = true;
+        let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+        let item = |instance: &str, native: &str, label: &str| {
+            let mut item = Item::new(ItemKey::new(instance, native), EventKind::Message);
+            item.title = "t".into();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.conversation_id = Some("C-shared".into());
+            item.context_label = Some(label.into());
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            item
+        };
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "slack-acme",
+                    Some(new_snapshot_id()),
+                    vec![item("slack-acme", "1", "#acme-eng")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "demo",
+                    Some(new_snapshot_id()),
+                    vec![item("demo", "2", "#demo-eng")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        // Unified view: the shared id must NOT collapse into one
+        // merged roll-up spanning both instances.
+        app.reload();
+        assert!(
+            app.conversations.is_empty(),
+            "unified view must not merge shared conversation ids: {:?}",
+            app.conversations
+        );
+
+        // Source-scoped selection shows only that source's
+        // conversation under the shared id.
+        app.source = Some("slack-acme".into());
+        app.reload();
+        assert_eq!(app.conversations.len(), 1);
+        assert_eq!(app.conversations[0].conversation_id, "C-shared");
+        assert_eq!(app.conversations[0].label, "#acme-eng");
+
+        app.source = Some("demo".into());
+        app.reload();
+        assert_eq!(app.conversations.len(), 1);
+        assert_eq!(app.conversations[0].conversation_id, "C-shared");
+        assert_eq!(app.conversations[0].label, "#demo-eng");
     }
 
     #[test]
