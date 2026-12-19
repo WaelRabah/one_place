@@ -18,6 +18,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_conversations.sql")),
     (3, include_str!("../migrations/0003_item_mail_fields.sql")),
+    (4, include_str!("../migrations/0004_snapshot_attempts.sql")),
 ];
 
 const SERVICE_SUBDIR: &str = "one-place";
@@ -462,6 +463,35 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
     Ok(())
 }
 
+/// Mark a snapshot run as started. Called for every batch carrying a
+/// snapshot id — including an empty one — so a completed snapshot over
+/// an empty listing is distinguishable from an abandoned run, whose
+/// staging the supervisor swept before any batch landed.
+pub fn record_snapshot_attempt(tx: &Transaction, instance: &str, snapshot_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO snapshot_attempts (instance, snapshot_id, started_at)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![instance, snapshot_id, now_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// Whether a snapshot run for this instance actually started (at least
+/// one of its batches was applied) and has not been reconciled or
+/// swept since.
+pub fn snapshot_attempt_exists(
+    tx: &Transaction,
+    instance: &str,
+    snapshot_id: &str,
+) -> Result<bool> {
+    let n: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM snapshot_attempts WHERE instance = ?1 AND snapshot_id = ?2",
+        rusqlite::params![instance, snapshot_id],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
+}
+
 /// Record one item as a member of a snapshot (staging write).
 pub fn record_member(
     tx: &Transaction,
@@ -498,19 +528,30 @@ pub fn delete_items_absent_from_snapshot(
     Ok(n)
 }
 
-/// Clear only the named snapshot's staging rows.
+/// Clear only the named snapshot's staging rows (members and the
+/// attempt marker).
 pub fn clear_snapshot_staging(tx: &Transaction, instance: &str, snapshot_id: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM snapshot_members WHERE instance = ?1 AND snapshot_id = ?2",
         rusqlite::params![instance, snapshot_id],
     )?;
+    tx.execute(
+        "DELETE FROM snapshot_attempts WHERE instance = ?1 AND snapshot_id = ?2",
+        rusqlite::params![instance, snapshot_id],
+    )?;
     Ok(())
 }
 
-/// Sweep all staging rows for an instance (transaction-scoped variant).
+/// Sweep all staging rows for an instance (transaction-scoped variant):
+/// members and attempt markers. Returns how many *member* rows were
+/// deleted.
 pub fn discard_staging_tx(tx: &Transaction, instance: &str) -> Result<usize> {
     let n = tx.execute(
         "DELETE FROM snapshot_members WHERE instance = ?1",
+        rusqlite::params![instance],
+    )?;
+    tx.execute(
+        "DELETE FROM snapshot_attempts WHERE instance = ?1",
         rusqlite::params![instance],
     )?;
     Ok(n)
@@ -1384,6 +1425,9 @@ mod tests {
         let (_dir, store) = store();
         store
             .with_tx(|tx| {
+                record_snapshot_attempt(tx, "gh", "s1")?;
+                record_snapshot_attempt(tx, "gh", "s2")?;
+                record_snapshot_attempt(tx, "gl", "s3")?;
                 record_member(tx, "gh", "s1", "a")?;
                 record_member(tx, "gh", "s2", "b")?;
                 record_member(tx, "gl", "s3", "c")?;
@@ -1399,6 +1443,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(remaining, 1, "other instance untouched");
+        // Attempt markers are swept with members — this is what keeps a
+        // late SnapshotDone from a dead run a no-op after a restart.
+        let attempts: i64 = store
+            .with_read(|c| {
+                c.query_row("SELECT COUNT(*) FROM snapshot_attempts", [], |r| r.get(0))
+                    .map_err(crate::store::Error::Sqlite)
+            })
+            .unwrap();
+        assert_eq!(attempts, 1, "only the other instance's attempt remains");
     }
 
     #[test]
@@ -2148,6 +2201,94 @@ mod tests {
             .with_read(|c| {
                 c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                     .map_err(Error::Sqlite)
+            })
+            .expect("count");
+        assert_eq!(n, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn migration_0004_applies_on_pre_0004_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("pre0004.sqlite3");
+
+        // Build a DB exactly as migrations 0001..=0003 left it, with a
+        // staged member row under the old schema.
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 )",
+            )
+            .expect("bootstrap");
+            conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+                .expect("0001");
+            conn.execute_batch(include_str!("../migrations/0002_conversations.sql"))
+                .expect("0002 conversations");
+            conn.execute_batch(include_str!("../migrations/0003_item_mail_fields.sql"))
+                .expect("0003 mail fields");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at)
+                 VALUES (1, '2026-01-01T00:00:00.000Z'),
+                        (2, '2026-01-02T00:00:00.000Z'),
+                        (3, '2026-01-03T00:00:00.000Z')",
+                [],
+            )
+            .expect("record 0001..=0003");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md,
+                                    occurred_at, first_seen_at)
+                 VALUES ('gh', 'old1', 'review', 'Wael', 'legacy', 'body',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("legacy row");
+            conn.execute(
+                "INSERT INTO snapshot_members (instance, snapshot_id, native_id)
+                 VALUES ('gh', 'snap-old', 'old1')",
+                [],
+            )
+            .expect("staged member");
+        }
+
+        // Reopening through the store applies 0004: the attempts table
+        // exists and starts empty, existing data is untouched, and the
+        // old members row survives (the supervisor sweeps it).
+        let store = Store::open(Some(&path)).expect("open applies 0004");
+        assert!(store.get_item("gh", "old1").unwrap().is_some());
+        let attempts: i64 = store
+            .with_read(|c| {
+                c.query_row("SELECT COUNT(*) FROM snapshot_attempts", [], |r| r.get(0))
+                    .map_err(crate::store::Error::Sqlite)
+            })
+            .expect("attempts table exists");
+        assert_eq!(attempts, 0);
+        let members: i64 = store
+            .with_read(|c| {
+                c.query_row("SELECT COUNT(*) FROM snapshot_members", [], |r| r.get(0))
+                    .map_err(crate::store::Error::Sqlite)
+            })
+            .unwrap();
+        assert_eq!(members, 1, "pre-0004 staging survives the upgrade");
+
+        // The new helpers round-trip, and re-running stays a no-op.
+        store
+            .with_tx(|tx| {
+                record_snapshot_attempt(tx, "gh", "snap-new")?;
+                record_snapshot_attempt(tx, "gh", "snap-new")?; // idempotent
+                assert!(snapshot_attempt_exists(tx, "gh", "snap-new")?);
+                assert!(!snapshot_attempt_exists(tx, "gh", "snap-old")?);
+                clear_snapshot_staging(tx, "gh", "snap-new")?;
+                assert!(!snapshot_attempt_exists(tx, "gh", "snap-new")?);
+                Ok(())
+            })
+            .unwrap();
+        store.run_migrations().expect("re-run");
+        let n: i64 = store
+            .with_read(|c| {
+                c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                    .map_err(crate::store::Error::Sqlite)
             })
             .expect("count");
         assert_eq!(n, MIGRATIONS.len() as i64);

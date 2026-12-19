@@ -6,14 +6,19 @@
 //!    is one transaction; versions are assigned inside it — `1` for new
 //!    items, `prior + 1` where `diff_item` reports content changed, prior
 //!    held otherwise. Plugins never see the counter.
-//! 2. **Snapshots reconcile only on `SnapshotDone`, atomically.** Batches
-//!    carrying a snapshot id stage their membership rows as they commit
+//! 2. **Snapshots reconcile only on `SnapshotDone`, atomically.** Every
+//!    batch carrying a snapshot id records a snapshot *attempt* (so a
+//!    completed snapshot over an empty listing is distinguishable from
+//!    an abandoned one) and stages its membership rows as it commits
 //!    (so a crash after any page is recoverable); the reconcile deletes
-//!    items the named snapshot did not see, writes the cursor, and clears
-//!    that snapshot's staging — all in one transaction. A `SnapshotDone`
-//!    with no staging rows for its id is ignored: that means its run was
-//!    abandoned (the supervisor sweeps staging on task restart), and
-//!    reconciling against an empty member set would delete everything.
+//!    items the named snapshot did not see, writes the cursor, and
+//!    clears that snapshot's staging — all in one transaction. A
+//!    `SnapshotDone` with no attempt row for its id is ignored: that
+//!    means its run was abandoned before any batch landed (the
+//!    supervisor sweeps staging on task restart), and reconciling
+//!    against it would delete everything. An attempted snapshot that
+//!    saw zero items, by contrast, reconciles normally: it deletes
+//!    every item of the instance and still saves the cursor.
 //!
 //! Provider-read flips (`source_unread` true -> false) advance
 //! `triage.read_below_version` to the item's stored version, so reading at
@@ -25,7 +30,8 @@ use one_place_sdk::{PluginOutput, SyncState};
 
 use crate::store::{
     advance_read_below, apply_removals, clear_snapshot_staging, delete_items_absent_from_snapshot,
-    diff_item, ensure_source, record_member, save_cursor, write_item, Error, Store,
+    diff_item, ensure_source, record_member, record_snapshot_attempt, save_cursor,
+    snapshot_attempt_exists, write_item, Error, Store,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -94,6 +100,13 @@ impl Ingestor {
 
         self.store.with_tx(|tx| {
             ensure_source(tx, &batch.instance)?;
+            // Record that this snapshot run started — even for an
+            // empty page batch — so its SnapshotDone can reconcile
+            // (see the module docs). INSERT OR IGNORE makes repeat
+            // pages of the same run idempotent.
+            if let Some(snapshot_id) = &batch.snapshot_id {
+                record_snapshot_attempt(tx, &batch.instance, snapshot_id)?;
+            }
             for item in &batch.items {
                 let diff = diff_item(tx, item)?;
                 // Version policy — the only assignment site in the
@@ -154,16 +167,15 @@ impl Ingestor {
         };
 
         self.store.with_tx(|tx| {
-            let members: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM snapshot_members
-                 WHERE instance = ?1 AND snapshot_id = ?2",
-                rusqlite::params![instance, snapshot_id],
-                |row| row.get(0),
-            )?;
-            if members == 0 {
-                // Abandoned run: its staging was swept on task restart.
-                // Reconciling an empty member set would delete every item
-                // of the instance, so this is a firm skip.
+            // Completion is keyed on the attempt row, not the member
+            // count: a snapshot that started (a batch was applied) but
+            // saw zero items is a completed empty listing and must
+            // reconcile — deleting every item and saving the cursor.
+            // Only a SnapshotDone with no attempt at all (its staging
+            // was swept on task restart before any batch landed) is an
+            // abandoned run: reconciling that would delete everything
+            // on a dead run's say-so, so it stays a firm skip.
+            if !snapshot_attempt_exists(tx, instance, snapshot_id)? {
                 tracing::warn!(
                     instance,
                     snapshot_id,
@@ -412,6 +424,104 @@ mod tests {
     }
 
     #[test]
+    fn empty_snapshot_reconciles_and_saves_cursor() {
+        let (_dir, ing) = setup();
+        let store = &ing.store;
+        // Pre-existing items from an earlier sync.
+        ing.handle(batch(
+            "gl",
+            None,
+            vec![item("gl", "1", "todo one"), item("gl", "2", "todo two")],
+            None,
+        ))
+        .unwrap();
+        ing.handle(batch(
+            "other",
+            None,
+            vec![item("other", "9", "unrelated")],
+            None,
+        ))
+        .unwrap();
+
+        // A completed snapshot whose listing is empty: the plugin emits
+        // one empty batch carrying the snapshot id (GitLab does this for
+        // an empty todos page), then SnapshotDone with its cursor.
+        let snapshot = new_snapshot_id();
+        let report = ing
+            .handle(batch("gl", Some(&snapshot), vec![], None))
+            .unwrap();
+        assert_eq!(report.written, 0);
+        // The attempt marker exists even though no member was staged.
+        assert_eq!(attempt_count(store, &snapshot), 1);
+        assert_eq!(staging_count(store, &snapshot), 0);
+        // Nothing is deleted until SnapshotDone.
+        assert_eq!(page_all(&ing).len(), 3);
+
+        let mut cursor = Cursor::new();
+        cursor.set("last_event_id", 42);
+        let report = ing
+            .handle(PluginOutput::SnapshotDone {
+                instance: "gl".into(),
+                snapshot_id: snapshot.clone(),
+                cursor: Some(cursor),
+            })
+            .unwrap();
+        assert_eq!(report.deleted, 2, "both gl items reconciled away");
+        assert!(report.cursor_saved);
+        assert!(report.inbox_changed);
+
+        assert!(store.get_item("gl", "1").unwrap().is_none());
+        assert!(store.get_item("gl", "2").unwrap().is_none());
+        assert!(
+            store.get_item("other", "9").unwrap().is_some(),
+            "other instances untouched"
+        );
+        assert_eq!(
+            store
+                .load_cursor("gl")
+                .unwrap()
+                .unwrap()
+                .get_i64("last_event_id"),
+            Some(42),
+            "cursor saved even though the snapshot was empty"
+        );
+        // Staging — members and attempts — cleared by the reconcile.
+        assert_eq!(attempt_count(store, &snapshot), 0);
+        assert_eq!(staging_count(store, &snapshot), 0);
+    }
+
+    #[test]
+    fn snapshot_done_without_any_attempt_is_still_ignored() {
+        let (_dir, ing) = setup();
+        let store = &ing.store;
+        ing.handle(batch(
+            "gl",
+            None,
+            vec![item("gl", "keep", "important")],
+            None,
+        ))
+        .unwrap();
+
+        // SnapshotDone for a snapshot no batch ever carried (e.g. its
+        // staging was swept before the batch applied): must stay a
+        // no-op — no deletions, no cursor write.
+        let mut cursor = Cursor::new();
+        cursor.set("last_event_id", 99);
+        let report = ing
+            .handle(PluginOutput::SnapshotDone {
+                instance: "gl".into(),
+                snapshot_id: new_snapshot_id(),
+                cursor: Some(cursor),
+            })
+            .unwrap();
+        assert_eq!(report.deleted, 0);
+        assert!(!report.cursor_saved);
+        assert!(!report.inbox_changed);
+        assert!(store.get_item("gl", "keep").unwrap().is_some());
+        assert!(store.load_cursor("gl").unwrap().is_none());
+    }
+
+    #[test]
     fn provider_read_flip_clears_local_unread() {
         let (_dir, ing) = setup();
         let store = &ing.store;
@@ -474,6 +584,19 @@ mod tests {
             .with_read(|c| {
                 c.query_row(
                     "SELECT COUNT(*) FROM snapshot_members WHERE snapshot_id = ?1",
+                    [snapshot_id],
+                    |r| r.get(0),
+                )
+                .map_err(Error::Sqlite)
+            })
+            .unwrap()
+    }
+
+    fn attempt_count(store: &Store, snapshot_id: &str) -> i64 {
+        store
+            .with_read(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM snapshot_attempts WHERE snapshot_id = ?1",
                     [snapshot_id],
                     |r| r.get(0),
                 )

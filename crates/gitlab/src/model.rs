@@ -52,6 +52,12 @@ pub struct TodoTarget {
     /// used as the fallback when the per-target description read fails.
     #[serde(default)]
     pub description: Option<String>,
+    /// Last-change timestamp of the target MR/issue. Fingerprint for
+    /// the cross-poll description cache: an unchanged value means the
+    /// cached description is still fresh and the per-target read can
+    /// be skipped entirely.
+    #[serde(default)]
+    pub updated_at: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -79,6 +85,14 @@ pub struct GitLabOptions {
     /// Page size; default 50 (GitLab caps at 100).
     #[serde(default = "default_page_size")]
     pub page_size: u32,
+    /// Safety budget for one snapshot's paging: pages are fetched and
+    /// validated before anything is emitted, and a listing that needs
+    /// more than this many pages fails the run without committing
+    /// anything (an incomplete snapshot would otherwise delete live
+    /// todos beyond the cut). Default 20 pages (1000 todos at the
+    /// default page size), clamped to 1..=1000.
+    #[serde(default = "default_max_pages")]
+    pub max_pages: u32,
 }
 
 fn default_base_url() -> String {
@@ -93,12 +107,17 @@ fn default_page_size() -> u32 {
     50
 }
 
+fn default_max_pages() -> u32 {
+    20
+}
+
 impl Default for GitLabOptions {
     fn default() -> Self {
         Self {
             base_url: default_base_url(),
             poll_secs: default_poll_secs(),
             page_size: default_page_size(),
+            max_pages: default_max_pages(),
         }
     }
 }
@@ -106,6 +125,13 @@ impl Default for GitLabOptions {
 impl GitLabOptions {
     pub fn api_base(&self) -> String {
         format!("{}/api/v4", self.base_url.trim_end_matches('/'))
+    }
+
+    /// The effective page budget: the configured `max_pages` clamped
+    /// to 1..=1000 (0 would fail every run; unbounded paging on a
+    /// pathological listing must stay bounded).
+    pub fn max_pages(&self) -> u32 {
+        self.max_pages.clamp(1, 1000)
     }
 }
 
@@ -296,6 +322,7 @@ mod tests {
                 title: Some(title.into()),
                 web_url: Some("https://gitlab.acme.io/platform/api/-/merge_requests/482".into()),
                 description: None,
+                updated_at: Some("2026-12-19T02:00:00Z".into()),
                 state: Some("opened".into()),
                 labels: vec!["backend".into(), "urgent".into()],
             }),
@@ -425,6 +452,7 @@ mod tests {
             title: Some("login flakes".into()),
             web_url: Some("https://gitlab.acme.io/platform/api/-/issues/12".into()),
             description: None,
+            updated_at: None,
             state: Some("opened".into()),
             labels: vec![],
         });
@@ -496,11 +524,32 @@ mod tests {
             GitLabOptions::default().api_base(),
             "https://gitlab.com/api/v4"
         );
+        assert_eq!(GitLabOptions::default().max_pages(), 20);
+
         let self_managed = GitLabOptions {
             base_url: "https://gitlab.acme.io/".into(),
             poll_secs: 30,
             page_size: 25,
+            max_pages: 5,
         };
         assert_eq!(self_managed.api_base(), "https://gitlab.acme.io/api/v4");
+        assert_eq!(self_managed.max_pages(), 5);
+    }
+
+    #[test]
+    fn options_max_pages_clamps_and_deserializes_with_default() {
+        // Absent key -> serde default (20 pages).
+        let absent: GitLabOptions =
+            serde_json::from_value(serde_json::json!({ "poll_secs": 30 })).unwrap();
+        assert_eq!(absent.max_pages(), 20);
+
+        // Out-of-range values clamp to 1..=1000.
+        for (configured, expected) in [(0u32, 1u32), (1, 1), (1000, 1000), (1001, 1000)] {
+            let opts = GitLabOptions {
+                max_pages: configured,
+                ..Default::default()
+            };
+            assert_eq!(opts.max_pages(), expected, "configured={configured}");
+        }
     }
 }

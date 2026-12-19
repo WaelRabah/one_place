@@ -22,6 +22,35 @@ struct TodoRow {
     id: i64,
     iid: i64,
     target_type: &'static str,
+    /// Target's `updated_at`, emitted on every todos payload (stable
+    /// unless a test moves it: the cross-poll description cache keys
+    /// on it).
+    updated_at: &'static str,
+    /// Embedded `target.description`, when the test wants the todos
+    /// payload itself to carry the text.
+    embedded_description: Option<&'static str>,
+}
+
+impl TodoRow {
+    fn new(id: i64, iid: i64, target_type: &'static str) -> Self {
+        Self {
+            id,
+            iid,
+            target_type,
+            updated_at: "2026-12-19T02:00:00Z",
+            embedded_description: None,
+        }
+    }
+
+    fn with_updated_at(mut self, updated_at: &'static str) -> Self {
+        self.updated_at = updated_at;
+        self
+    }
+
+    fn with_embedded_description(mut self, text: &'static str) -> Self {
+        self.embedded_description = Some(text);
+        self
+    }
 }
 
 struct FakeGitLab {
@@ -36,6 +65,10 @@ struct FakeGitLab {
     failing_iid: Arc<Mutex<Option<i64>>>,
     /// Flip to drop todo 2 from the listing (marked done at GitLab).
     done_todo_2: Arc<AtomicBool>,
+    /// Flip to drop every todo from the listing (all marked done).
+    all_done: Arc<AtomicBool>,
+    /// Per-target-path description read counts (cache assertions).
+    description_hits: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl FakeGitLab {
@@ -49,6 +82,8 @@ impl FakeGitLab {
             descriptions: Arc::new(Mutex::new(HashMap::new())),
             failing_iid: Arc::new(Mutex::new(None)),
             done_todo_2: Arc::new(AtomicBool::new(false)),
+            all_done: Arc::new(AtomicBool::new(false)),
+            description_hits: Arc::new(Mutex::new(HashMap::new())),
         });
         let task_server = Arc::clone(&server);
         std::thread::spawn(move || task_server.serve());
@@ -80,6 +115,25 @@ impl FakeGitLab {
 
     fn mark_todo_2_done(&self) {
         self.done_todo_2.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_all_done(&self) {
+        self.all_done.store(true, Ordering::SeqCst);
+    }
+
+    /// How many per-target description reads hit `path`
+    /// (e.g. `/projects/7/merge_requests/482`).
+    fn description_hits(&self, path: &str) -> usize {
+        self.description_hits
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn total_description_hits(&self) -> usize {
+        self.description_hits.lock().unwrap().values().sum()
     }
 
     fn serve(&self) {
@@ -121,6 +175,12 @@ impl FakeGitLab {
                     .next()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(-1);
+                *self
+                    .description_hits
+                    .lock()
+                    .unwrap()
+                    .entry(format!("/projects/7/{segment}/{iid}"))
+                    .or_insert(0) += 1;
                 if *self.failing_iid.lock().unwrap() == Some(iid) {
                     return ("500 Internal Server Error", "{}".into());
                 }
@@ -152,12 +212,14 @@ impl FakeGitLab {
     }
 
     fn todos_page(&self, page: usize) -> String {
+        let all_done = self.all_done.load(Ordering::SeqCst);
+        let done_2 = self.done_todo_2.load(Ordering::SeqCst);
         let open: Vec<TodoRow> = self
             .todos
             .lock()
             .unwrap()
             .iter()
-            .filter(|t| !(self.done_todo_2.load(Ordering::SeqCst) && t.id == 2))
+            .filter(|t| !all_done && !(done_2 && t.id == 2))
             .cloned()
             .collect();
         let start = (page - 1).saturating_mul(self.page_size);
@@ -179,6 +241,20 @@ impl FakeGitLab {
                 } else {
                     "merge_requests"
                 };
+                let mut target = serde_json::json!({
+                    "iid": t.iid,
+                    "title": format!("Target !{} — attention needed", t.iid),
+                    "web_url": format!(
+                        "https://gitlab.acme.io/platform/api/-/{kind_path}/{}",
+                        t.iid
+                    ),
+                    "updated_at": t.updated_at,
+                    "state": "opened",
+                    "labels": ["backend"]
+                });
+                if let Some(text) = t.embedded_description {
+                    target["description"] = text.into();
+                }
                 serde_json::json!({
                     "id": t.id,
                     "project": {
@@ -190,16 +266,7 @@ impl FakeGitLab {
                     "action_name": action,
                     "author": { "name": format!("Author {}", t.id) },
                     "target_type": t.target_type,
-                    "target": {
-                        "iid": t.iid,
-                        "title": format!("Target !{} — attention needed", t.iid),
-                        "web_url": format!(
-                            "https://gitlab.acme.io/platform/api/-/{kind_path}/{}",
-                            t.iid
-                        ),
-                        "state": "opened",
-                        "labels": ["backend"]
-                    },
+                    "target": target,
                     "created_at": format!("2026-12-19T02:{:02}:00Z", t.id % 60)
                 })
             })
@@ -255,25 +322,54 @@ fn page_rows(ingestor: &Ingestor) -> Vec<one_place_core::store::ItemRow> {
         .unwrap()
 }
 
+/// Wait for the next Backoff status (a failed poll reports one with
+/// the error detail). Batches seen meanwhile are applied like the
+/// supervisor would — a correct fetch-first plugin emits none, which
+/// is exactly what the truncation test asserts on the read model.
+async fn next_backoff_status(
+    out_rx: &mut tokio::sync::mpsc::Receiver<PluginOutput>,
+    ingestor: &Ingestor,
+) -> String {
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::Status {
+                status,
+                instance: _,
+            } if status.state == one_place_sdk::SyncState::Backoff => {
+                return status.detail.unwrap_or_default();
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}
+
+fn staging_counts(store: &Store) -> (i64, i64) {
+    store
+        .with_read(|c| {
+            let members: i64 =
+                c.query_row("SELECT COUNT(*) FROM snapshot_members", [], |r| r.get(0))?;
+            let attempts: i64 =
+                c.query_row("SELECT COUNT(*) FROM snapshot_attempts", [], |r| r.get(0))?;
+            Ok((members, attempts))
+        })
+        .unwrap()
+}
+
 #[tokio::test]
 async fn pat_snapshot_cursor_and_refresh() {
     let server = FakeGitLab::spawn(2);
     server.set_todos(vec![
-        TodoRow {
-            id: 1,
-            iid: 401,
-            target_type: "MergeRequest",
-        },
-        TodoRow {
-            id: 2,
-            iid: 402,
-            target_type: "MergeRequest",
-        },
-        TodoRow {
-            id: 3,
-            iid: 403,
-            target_type: "Issue",
-        },
+        TodoRow::new(1, 401, "MergeRequest"),
+        TodoRow::new(2, 402, "MergeRequest"),
+        TodoRow::new(3, 403, "Issue"),
     ]);
 
     let dir = tempfile::tempdir().unwrap();
@@ -388,6 +484,20 @@ async fn spawn_plugin(
     Ingestor,
     tokio::task::JoinHandle<()>,
 ) {
+    spawn_plugin_with_options(server, None).await
+}
+
+/// Like [`spawn_plugin`], with an explicit `max_pages` page budget
+/// (default when `None`: the plugin's own default of 20).
+async fn spawn_plugin_with_options(
+    server: &FakeGitLab,
+    max_pages: Option<u32>,
+) -> (
+    tokio::sync::mpsc::Sender<ControlMsg>,
+    tokio::sync::mpsc::Receiver<PluginOutput>,
+    Ingestor,
+    tokio::task::JoinHandle<()>,
+) {
     let dir = tempfile::tempdir().unwrap();
     // Leak the dir: the store lives as long as the test process.
     let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
@@ -401,6 +511,9 @@ async fn spawn_plugin(
     options.insert("base_url".into(), server.base_url().into());
     options.insert("poll_secs".into(), 3600u64.into());
     options.insert("page_size".into(), 2u32.into());
+    if let Some(max_pages) = max_pages {
+        options.insert("max_pages".into(), max_pages.into());
+    }
     let ctx = PluginContext {
         instance: "gitlab-work".into(),
         options: Options::from_map(options),
@@ -445,22 +558,10 @@ async fn description_read_enriches_and_degrades() {
     let server = FakeGitLab::spawn(100);
     server.set_todos(vec![
         // Two todos on the same MR: the description read is memoized.
-        TodoRow {
-            id: 1,
-            iid: 482,
-            target_type: "MergeRequest",
-        },
-        TodoRow {
-            id: 2,
-            iid: 482,
-            target_type: "MergeRequest",
-        },
+        TodoRow::new(1, 482, "MergeRequest"),
+        TodoRow::new(2, 482, "MergeRequest"),
         // Issue todo whose description read fails: degrades gracefully.
-        TodoRow {
-            id: 4,
-            iid: 12,
-            target_type: "Issue",
-        },
+        TodoRow::new(4, 12, "Issue"),
     ]);
     server.set_description(482, "Adds a token-bucket limiter to the API.");
     server.fail_description_for(12);
@@ -517,21 +618,9 @@ async fn description_read_enriches_and_degrades() {
 async fn done_todo_reconciles_on_refresh() {
     let server = FakeGitLab::spawn(2);
     server.set_todos(vec![
-        TodoRow {
-            id: 1,
-            iid: 401,
-            target_type: "MergeRequest",
-        },
-        TodoRow {
-            id: 2,
-            iid: 402,
-            target_type: "MergeRequest",
-        },
-        TodoRow {
-            id: 3,
-            iid: 403,
-            target_type: "Issue",
-        },
+        TodoRow::new(1, 401, "MergeRequest"),
+        TodoRow::new(2, 402, "MergeRequest"),
+        TodoRow::new(3, 403, "Issue"),
     ]);
 
     let (control_tx, mut out_rx, ingestor, task) = spawn_plugin(&server).await;
@@ -562,6 +651,223 @@ async fn done_todo_reconciles_on_refresh() {
             .get_i64("last_event_id"),
         Some(3)
     );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+#[tokio::test]
+async fn all_todos_done_reconciles_to_empty() {
+    let server = FakeGitLab::spawn(2);
+    server.set_todos(vec![
+        TodoRow::new(1, 401, "MergeRequest"),
+        TodoRow::new(2, 402, "MergeRequest"),
+        TodoRow::new(3, 403, "Issue"),
+    ]);
+
+    let (control_tx, mut out_rx, ingestor, task) = spawn_plugin(&server).await;
+    let cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+    assert_eq!(cursor.get_i64("last_event_id"), Some(3));
+    assert_eq!(page_rows(&ingestor).len(), 3);
+
+    // Every todo gets marked done: the listing is now empty. The
+    // completed empty snapshot must still reconcile — prior rows are
+    // deleted and the cursor persists (not skipped as "abandoned").
+    server.mark_all_done();
+    control_tx.send(ControlMsg::Refresh).await.unwrap();
+    let cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+    assert_eq!(
+        cursor.get_i64("last_event_id"),
+        Some(3),
+        "cursor is carried through an empty snapshot"
+    );
+
+    assert!(
+        page_rows(&ingestor).is_empty(),
+        "all rows reconciled away once the listing reaches zero"
+    );
+    assert_eq!(
+        ingestor
+            .store()
+            .load_cursor("gitlab-work")
+            .unwrap()
+            .unwrap()
+            .get_i64("last_event_id"),
+        Some(3),
+        "cursor persisted by the empty reconcile"
+    );
+    assert_eq!(
+        staging_counts(ingestor.store()),
+        (0, 0),
+        "no staging left behind"
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+#[tokio::test]
+async fn truncated_listing_emits_nothing_until_budget_fits() {
+    // Page size 2; the listing grows to 5 todos = 3 pages.
+    let server = FakeGitLab::spawn(2);
+    server.set_todos(vec![TodoRow::new(1, 401, "MergeRequest")]);
+
+    // Budget of 1 page: the initial single-page listing succeeds and
+    // commits items + cursor 1.
+    let (control_tx, mut out_rx, ingestor, task) =
+        spawn_plugin_with_options(&server, Some(1)).await;
+    let cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+    assert_eq!(cursor.get_i64("last_event_id"), Some(1));
+    assert_eq!(page_rows(&ingestor).len(), 1);
+
+    // The listing grows past the budget (5 todos, 3 pages): the run
+    // must fail before emitting anything — prior items and cursor
+    // intact, zero staging rows for the failed run.
+    server.set_todos(vec![
+        TodoRow::new(1, 401, "MergeRequest"),
+        TodoRow::new(2, 402, "MergeRequest"),
+        TodoRow::new(3, 403, "MergeRequest"),
+        TodoRow::new(4, 404, "MergeRequest"),
+        TodoRow::new(5, 405, "MergeRequest"),
+    ]);
+    control_tx.send(ControlMsg::Refresh).await.unwrap();
+    let detail = next_backoff_status(&mut out_rx, &ingestor).await;
+    assert!(
+        detail.contains("exceeded 1 pages"),
+        "truncation error surfaces: {detail}"
+    );
+
+    let rows = page_rows(&ingestor);
+    assert_eq!(rows.len(), 1, "prior items retained: {rows:?}");
+    assert_eq!(rows[0].native_id, "1");
+    assert_eq!(
+        ingestor
+            .store()
+            .load_cursor("gitlab-work")
+            .unwrap()
+            .unwrap()
+            .get_i64("last_event_id"),
+        Some(1),
+        "prior cursor retained"
+    );
+    assert_eq!(
+        staging_counts(ingestor.store()),
+        (0, 0),
+        "failed run staged nothing (no members, no attempts)"
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // Same listing, budget that fits (3 pages ≤ 4): a fresh plugin
+    // run stages all pages and reconciles.
+    let (control_tx, mut out_rx, ingestor, task) =
+        spawn_plugin_with_options(&server, Some(4)).await;
+    let cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+    assert_eq!(cursor.get_i64("last_event_id"), Some(5));
+    assert_eq!(page_rows(&ingestor).len(), 5);
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+#[tokio::test]
+async fn description_cache_skips_unchanged_targets_and_refetches_on_change() {
+    let server = FakeGitLab::spawn(100);
+    server.set_todos(vec![TodoRow::new(1, 482, "MergeRequest")]);
+    server.set_description(482, "First description text.");
+
+    let (control_tx, mut out_rx, ingestor, task) = spawn_plugin(&server).await;
+    let _cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+
+    let path = "/projects/7/merge_requests/482";
+    assert_eq!(server.description_hits(path), 1, "first poll reads once");
+    let row = page_rows(&ingestor).into_iter().next().unwrap();
+    assert!(
+        row.body_md.contains("First description text."),
+        "{}",
+        row.body_md
+    );
+
+    // Second poll, target unchanged (same updated_at): zero
+    // description reads, body intact.
+    control_tx.send(ControlMsg::Refresh).await.unwrap();
+    let _cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+    assert_eq!(
+        server.description_hits(path),
+        1,
+        "unchanged updated_at must not re-read"
+    );
+    let row = page_rows(&ingestor).into_iter().next().unwrap();
+    assert!(
+        row.body_md.contains("First description text."),
+        "cached body kept: {}",
+        row.body_md
+    );
+
+    // The MR changes (new updated_at, new description): the next poll
+    // refetches exactly once and renders the new text.
+    server.set_description(482, "Second description text.");
+    server.set_todos(vec![
+        TodoRow::new(1, 482, "MergeRequest").with_updated_at("2026-12-19T03:00:00Z")
+    ]);
+    control_tx.send(ControlMsg::Refresh).await.unwrap();
+    let _cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+    assert_eq!(
+        server.description_hits(path),
+        2,
+        "changed updated_at refetches"
+    );
+    let row = page_rows(&ingestor).into_iter().next().unwrap();
+    assert!(
+        row.body_md.contains("Second description text."),
+        "updated body rendered: {}",
+        row.body_md
+    );
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+}
+
+#[tokio::test]
+async fn embedded_target_description_skips_the_read_entirely() {
+    let server = FakeGitLab::spawn(100);
+    server.set_todos(vec![TodoRow::new(1, 482, "MergeRequest")
+        .with_embedded_description("Embedded body from the todos payload.")]);
+    // A per-target read would return different text — it must never happen.
+    server.set_description(482, "must never be read");
+
+    let (control_tx, mut out_rx, ingestor, task) = spawn_plugin(&server).await;
+    let _cursor = next_snapshot_done(&mut out_rx, &ingestor).await;
+
+    assert_eq!(
+        server.total_description_hits(),
+        0,
+        "embedded description means zero per-target reads"
+    );
+    let row = page_rows(&ingestor).into_iter().next().unwrap();
+    assert!(
+        row.body_md
+            .contains("Embedded body from the todos payload."),
+        "{}",
+        row.body_md
+    );
+    assert!(!row.body_md.contains("must never be read"));
 
     control_tx.send(ControlMsg::Shutdown).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), task)
