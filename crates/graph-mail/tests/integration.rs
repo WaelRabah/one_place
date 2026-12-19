@@ -29,7 +29,12 @@ struct FakeState {
     authorized: AtomicBool,
     new_mail: AtomicBool,
     removed_mail: AtomicBool,
+    new_sent_mail: AtomicBool,
     snapshot_hits: AtomicUsize,
+    /// When set, the inbox delta endpoint 500s — used to stop a sweep
+    /// mid-flight (after an earlier folder committed) so the legacy
+    /// cursor regression can prove the legacy link survives.
+    fail_inbox_delta: AtomicBool,
 }
 
 fn mail(id: &str, subject: &str, read: bool, importance: &str) -> serde_json::Value {
@@ -50,6 +55,48 @@ fn mail(id: &str, subject: &str, read: bool, importance: &str) -> serde_json::Va
         "conversationId": "conv-1",
         "importance": importance
     })
+}
+
+fn sent_mail(id: &str, subject: &str) -> serde_json::Value {
+    let mut message = mail(id, subject, true, "normal");
+    message["sentDateTime"] = serde_json::json!("2026-12-17T08:15:00Z");
+    message
+}
+
+/// Attachment metadata `m1` carries in the snapshot (via `$expand`)
+/// and `m4` carries through the per-message fallback GET on delta.
+/// The fake only embeds these when asked — mirroring real Graph.
+fn with_attachments(message: &mut serde_json::Value, id: &str) {
+    match id {
+        "m1" => {
+            message["hasAttachments"] = serde_json::json!(true);
+            message["attachments"] = serde_json::json!([
+                { "name": "report.pdf", "size": 123456, "contentType": "application/pdf", "isInline": false },
+                { "name": "logo.png", "size": 789, "contentType": "image/png", "isInline": true }
+            ]);
+        }
+        "m4" => {
+            message["hasAttachments"] = serde_json::json!(true);
+            // Delta payloads carry the flag but NO metadata (Graph's
+            // verbatim follow-on pages) — the plugin's per-message
+            // fallback GET must supply it.
+            message["attachments"] = serde_json::json!([]);
+        }
+        _ => {}
+    }
+}
+
+fn message_attachments(id: &str) -> Option<serde_json::Value> {
+    match id {
+        "m1" => Some(serde_json::json!([
+            { "name": "report.pdf", "size": 123456, "contentType": "application/pdf", "isInline": false },
+            { "name": "logo.png", "size": 789, "contentType": "image/png", "isInline": true }
+        ])),
+        "m4" => Some(serde_json::json!([
+            { "name": "numbers.xlsx", "size": 54321, "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "isInline": false }
+        ])),
+        _ => None,
+    }
 }
 
 impl FakeGraph {
@@ -134,75 +181,171 @@ impl FakeGraph {
         if !authenticated {
             return ("401 Unauthorized", "{}".into());
         }
-        if path.contains("/messages/delta") {
-            if query.contains("deltaToken=latest") {
-                return (
+        // Per-message attachments collection (delta fallback path).
+        if let Some(id) = path
+            .strip_prefix("/v1.0/me/messages/")
+            .and_then(|rest| rest.strip_suffix("/attachments"))
+        {
+            return match message_attachments(id) {
+                Some(attachments) => (
                     "200 OK",
-                    serde_json::json!({
-                        "value": [],
-                        "@odata.deltaLink": format!("{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A2", self.base_url())
-                    })
-                    .to_string(),
-                );
-            }
-            // A sweep: page A2 onwards.
-            if self.state.new_mail.load(Ordering::SeqCst) {
-                return (
-                    "200 OK",
-                    serde_json::json!({
-                        "value": [mail("m4", "quarterly numbers are in", false, "normal")],
-                        "@odata.deltaLink": format!("{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A3", self.base_url())
-                    })
-                    .to_string(),
-                );
-            }
-            if self.state.removed_mail.load(Ordering::SeqCst) {
-                return (
-                    "200 OK",
-                    serde_json::json!({
-                        "value": [
-                            { "id": "m2", "@removed": { "reason": "deleted" } }
-                        ],
-                        "@odata.deltaLink": format!("{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A4", self.base_url())
-                    })
-                    .to_string(),
-                );
-            }
+                    serde_json::json!({ "value": attachments }).to_string(),
+                ),
+                None => ("404 Not Found", "{}".into()),
+            };
+        }
+        let Some(folder) = mail_folder(path) else {
+            return ("404 Not Found", "{}".into());
+        };
+        if path.ends_with("/messages/delta") {
+            return self.respond_delta(folder, query);
+        }
+        if path.ends_with("/messages") {
+            return self.respond_messages(folder, query);
+        }
+        ("404 Not Found", "{}".into())
+    }
+
+    fn respond_delta(&self, folder: &str, query: &str) -> (&'static str, String) {
+        let link = |token: &str| {
+            format!(
+                "{}/v1.0/me/mailFolders/{folder}/messages/delta?%24deltatoken={token}",
+                self.base_url()
+            )
+        };
+        let latest_token = match folder {
+            "inbox" => "A2",
+            "sentitems" => "S2",
+            _ => return ("404 Not Found", "{}".into()),
+        };
+        if query.contains("deltaToken=latest") {
             return (
                 "200 OK",
                 serde_json::json!({
                     "value": [],
-                    "@odata.deltaLink": format!("{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A2", self.base_url())
+                    "@odata.deltaLink": link(latest_token)
                 })
                 .to_string(),
             );
         }
-        if path.ends_with("/mailFolders/inbox/messages") {
-            let hits = self.state.snapshot_hits.fetch_add(1, Ordering::SeqCst);
-            if query.contains("page=2") || hits >= 1 {
-                // Page 2: one more mail, end of list.
-                return (
+        // The legacy-cursor regression flips this to simulate a
+        // mid-sweep failure after an earlier folder committed.
+        if folder == "inbox" && self.state.fail_inbox_delta.load(Ordering::SeqCst) {
+            return ("500 Internal Server Error", "{}".into());
+        }
+        match folder {
+            "inbox" => {
+                if self.state.new_mail.load(Ordering::SeqCst) {
+                    let mut m4 = mail("m4", "quarterly numbers are in", false, "normal");
+                    with_attachments(&mut m4, "m4");
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [m4],
+                            "@odata.deltaLink": link("A3")
+                        })
+                        .to_string(),
+                    );
+                }
+                if self.state.removed_mail.load(Ordering::SeqCst) {
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [
+                                { "id": "m2", "@removed": { "reason": "deleted" } }
+                            ],
+                            "@odata.deltaLink": link("A4")
+                        })
+                        .to_string(),
+                    );
+                }
+                (
                     "200 OK",
                     serde_json::json!({
-                        "value": [mail("m3", "lunch?", true, "low")],
+                        "value": [],
+                        "@odata.deltaLink": link("A2")
                     })
                     .to_string(),
-                );
+                )
             }
-            return (
+            "sentitems" => {
+                if self.state.new_sent_mail.load(Ordering::SeqCst) {
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [sent_mail("s2", "Re: Q4 planning doc")],
+                            "@odata.deltaLink": link("S3")
+                        })
+                        .to_string(),
+                    );
+                }
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "value": [],
+                        "@odata.deltaLink": link("S2")
+                    })
+                    .to_string(),
+                )
+            }
+            _ => ("404 Not Found", "{}".into()),
+        }
+    }
+
+    fn respond_messages(&self, folder: &str, query: &str) -> (&'static str, String) {
+        // Mirror real Graph: `attachments[]` only rides along when the
+        // request carried `$expand=attachments`. A missing expand in
+        // the plugin's URL now fails the snapshot assertion in the
+        // test — this is what un-masks the HIGH finding.
+        let expand = query.contains("expand=attachments");
+        let maybe_expand = |mut message: serde_json::Value| {
+            if expand {
+                let id = message["id"].as_str().unwrap_or_default().to_owned();
+                with_attachments(&mut message, &id);
+            }
+            message
+        };
+        match folder {
+            "inbox" => {
+                let hits = self.state.snapshot_hits.fetch_add(1, Ordering::SeqCst);
+                if query.contains("page=2") || hits >= 1 {
+                    // Page 2: one more mail, end of list.
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [maybe_expand(mail("m3", "lunch?", true, "low"))],
+                        })
+                        .to_string(),
+                    );
+                }
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "value": [
+                            maybe_expand(mail("m1", "Q4 planning doc", true, "normal")),
+                            maybe_expand(mail("m2", "URGENT: vendor breach", false, "high"))
+                        ],
+                        "@odata.nextLink": format!("{}/v1.0/me/mailFolders/inbox/messages?page=2", self.base_url())
+                    })
+                    .to_string(),
+                )
+            }
+            "sentitems" => (
                 "200 OK",
                 serde_json::json!({
-                    "value": [
-                        mail("m1", "Q4 planning doc", true, "normal"),
-                        mail("m2", "URGENT: vendor breach", false, "high")
-                    ],
-                    "@odata.nextLink": format!("{}/v1.0/me/mailFolders/inbox/messages?page=2", self.base_url())
+                    "value": [sent_mail("s1", "Q4 planning doc")],
                 })
                 .to_string(),
-            );
+            ),
+            _ => ("404 Not Found", "{}".into()),
         }
-        ("404 Not Found", "{}".into())
     }
+}
+
+fn mail_folder(path: &str) -> Option<&str> {
+    let rest = path.split("/mailFolders/").nth(1)?;
+    let folder = rest.split('/').next()?;
+    (!folder.is_empty()).then_some(folder)
 }
 
 fn tokens(origin: &str) -> serde_json::Value {
@@ -214,7 +357,12 @@ fn tokens(origin: &str) -> serde_json::Value {
     })
 }
 
-fn context(server: &FakeGraph, secrets: one_place_sdk::InMemorySecretStore) -> PluginContext {
+fn context_with(
+    server: &FakeGraph,
+    secrets: one_place_sdk::InMemorySecretStore,
+    cursor: one_place_sdk::Cursor,
+    folders: Option<&[&str]>,
+) -> PluginContext {
     let mut options = serde_json::Map::new();
     options.insert("tenant_id".into(), "t-tenant".into());
     options.insert("client_id".into(), "c-client".into());
@@ -223,14 +371,29 @@ fn context(server: &FakeGraph, secrets: one_place_sdk::InMemorySecretStore) -> P
     options.insert("poll_secs".into(), 3600u64.into());
     options.insert("page_size".into(), 2.into());
     options.insert("max_backfill".into(), 10.into());
+    if let Some(folders) = folders {
+        options.insert("folders".into(), serde_json::json!(folders));
+    }
     PluginContext {
         instance: "work-mail".into(),
         options: Options::from_map(options),
         secrets: one_place_sdk::ScopedSecretStore::new(Arc::new(secrets), "work-mail"),
         http: reqwest::Client::new(),
         loopback: Default::default(),
-        cursor: Default::default(),
+        cursor,
     }
+}
+
+fn context(server: &FakeGraph, secrets: one_place_sdk::InMemorySecretStore) -> PluginContext {
+    context_with(server, secrets, Default::default(), None)
+}
+
+fn refresh_secrets() -> one_place_sdk::InMemorySecretStore {
+    let secrets = one_place_sdk::InMemorySecretStore::default();
+    secrets
+        .set("work-mail", "refresh_token", "refresh-earlier")
+        .unwrap();
+    secrets
 }
 
 #[tokio::test]
@@ -281,7 +444,8 @@ async fn device_code_login_snapshot_and_delta_sync() {
     server_state.authorized.store(true, Ordering::SeqCst);
 
     // Snapshot: two pages (m1+m2, then m3), then SnapshotDone carrying
-    // the delta link.
+    // the per-folder delta link.
+    let mut snapshot_ids = Vec::new();
     loop {
         let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
             .await
@@ -289,12 +453,38 @@ async fn device_code_login_snapshot_and_delta_sync() {
             .expect("channel open");
         match output {
             PluginOutput::Batch(batch) => {
-                assert!(batch.snapshot_id.is_some(), "snapshot pages stage");
+                snapshot_ids.push(batch.snapshot_id.clone().expect("snapshot pages stage"));
                 ingestor.handle(PluginOutput::Batch(batch)).unwrap();
             }
-            PluginOutput::SnapshotDone { cursor, .. } => {
+            PluginOutput::SnapshotDone {
+                instance,
+                snapshot_id,
+                cursor,
+            } => {
                 let cursor = cursor.expect("delta link committed");
-                assert!(cursor.get_str("delta_link").unwrap().contains("A2"));
+                assert!(
+                    snapshot_ids.iter().all(|sid| sid == &snapshot_id),
+                    "SnapshotDone id matches the staged batches"
+                );
+                assert!(cursor
+                    .get_str("folders.inbox.delta_link")
+                    .unwrap()
+                    .contains("A2"));
+                assert!(
+                    cursor.get_str("delta_link").is_none(),
+                    "legacy top-level link replaced by per-folder shape"
+                );
+                let report = ingestor
+                    .handle(PluginOutput::SnapshotDone {
+                        instance,
+                        snapshot_id,
+                        cursor: Some(cursor),
+                    })
+                    .unwrap();
+                assert!(
+                    report.cursor_saved,
+                    "matching snapshot id lets reconcile commit the cursor"
+                );
                 break;
             }
             PluginOutput::Status { .. } => continue,
@@ -330,6 +520,21 @@ async fn device_code_login_snapshot_and_delta_sync() {
     assert!(urgent.attention, "high importance needs you");
     assert_eq!(urgent.kind, one_place_sdk::EventKind::Mail);
 
+    // Attachments arrive through `$expand=attachments` on the snapshot
+    // URL: the fake withholds metadata without it, mirroring real
+    // Graph — a stripped expand fails here. Inline entries excluded.
+    let m1 = page("m1").expect("m1");
+    assert_eq!(
+        m1.attachments,
+        vec![one_place_sdk::Attachment {
+            name: "report.pdf".into(),
+            size_bytes: Some(123_456),
+            content_type: Some("application/pdf".into()),
+        }],
+        "snapshot `$expand` delivers attachment metadata (inline excluded)"
+    );
+    assert!(page("m2").unwrap().attachments.is_empty());
+
     // New mail arrives on the next sweep, unread and mapped.
     server_state.new_mail.store(true, Ordering::SeqCst);
     control_tx.send(ControlMsg::Refresh).await.unwrap();
@@ -352,6 +557,19 @@ async fn device_code_login_snapshot_and_delta_sync() {
     }
     let fresh = page("m4").expect("new mail landed");
     assert!(fresh.unread());
+    // Delta entries carry `hasAttachments` without metadata (Graph's
+    // verbatim follow-on pages): the per-message fallback GET supplied it.
+    assert_eq!(
+        fresh.attachments,
+        vec![one_place_sdk::Attachment {
+            name: "numbers.xlsx".into(),
+            size_bytes: Some(54_321),
+            content_type: Some(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into()
+            ),
+        }],
+        "delta fallback GET merges attachment metadata"
+    );
 
     // A provider-side delete becomes an explicit removal.
     server_state.new_mail.store(false, Ordering::SeqCst);
@@ -425,4 +643,501 @@ async fn stored_refresh_token_logs_in_silently() {
         .await
         .expect("task joins")
         .expect("join ok");
+}
+
+#[tokio::test]
+async fn multi_folder_snapshot_and_per_folder_delta_sweeps() {
+    let server = FakeGraph::spawn();
+    let state = Arc::clone(&server.state);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // --- First run: one snapshot across both folders. ---
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        Default::default(),
+                        Some(&["inbox", "sentitems"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut snapshot_ids = Vec::new();
+    let (done_id, cursor) = loop {
+        let output = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("next output")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                snapshot_ids.push(batch.snapshot_id.clone().expect("snapshot pages stage"));
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone {
+                snapshot_id,
+                cursor,
+                ..
+            } => break (snapshot_id, cursor.expect("cursor committed")),
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    };
+    assert!(
+        snapshot_ids.len() >= 3,
+        "inbox pages + sentitems page all staged"
+    );
+    assert!(
+        snapshot_ids.iter().all(|sid| sid == &done_id),
+        "every folder's pages share the SnapshotDone id"
+    );
+
+    let inbox_link = format!(
+        "{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A2",
+        server.base_url()
+    );
+    let sent_link = format!(
+        "{}/v1.0/me/mailFolders/sentitems/messages/delta?%24deltatoken=S2",
+        server.base_url()
+    );
+    assert_eq!(
+        cursor.get_str("folders.inbox.delta_link"),
+        Some(inbox_link.as_str())
+    );
+    assert_eq!(
+        cursor.get_str("folders.sentitems.delta_link"),
+        Some(sent_link.as_str())
+    );
+    assert!(
+        cursor.get_str("delta_link").is_none(),
+        "legacy top-level link gone"
+    );
+
+    let report = ingestor
+        .handle(PluginOutput::SnapshotDone {
+            instance: "work-mail".into(),
+            snapshot_id: done_id.clone(),
+            cursor: Some(cursor),
+        })
+        .unwrap();
+    assert_eq!(report.reconciled.as_deref(), Some(done_id.as_str()));
+    assert!(
+        report.cursor_saved,
+        "matched id lets reconcile commit the cursor"
+    );
+
+    let rows = ingestor
+        .store()
+        .page(&PageQuery {
+            limit: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    let row = |native: &str| rows.iter().find(|r| r.native_id == native).unwrap();
+    assert_eq!(row("m1").folder.as_deref(), Some("inbox"));
+    assert_eq!(row("m3").folder.as_deref(), Some("inbox"));
+    assert_eq!(row("s1").folder.as_deref(), Some("sentitems"));
+    assert_eq!(row("s1").kind, one_place_sdk::EventKind::Mail);
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // --- Restart: the stored cursor drives per-folder delta sweeps. ---
+    let stored_cursor = ingestor
+        .store()
+        .load_cursor("work-mail")
+        .unwrap()
+        .expect("cursor saved");
+    state.new_mail.store(true, Ordering::SeqCst);
+    state.new_sent_mail.store(true, Ordering::SeqCst);
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        stored_cursor,
+                        Some(&["inbox", "sentitems"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut fresh: Vec<(String, Option<String>)> = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fresh.len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no delta batch for both folders"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(
+                    batch.snapshot_id.is_none(),
+                    "restart sweeps are incremental"
+                );
+                for item in &batch.items {
+                    fresh.push((item.key.native_id.clone(), item.folder.clone()));
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("a cursor with links must delta-sweep, not snapshot")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(fresh.contains(&("m4".into(), Some("inbox".into()))));
+    assert!(fresh.contains(&("s2".into(), Some("sentitems".into()))));
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    assert!(stored
+        .get_str("folders.inbox.delta_link")
+        .unwrap()
+        .contains("A3"));
+    assert!(stored
+        .get_str("folders.sentitems.delta_link")
+        .unwrap()
+        .contains("S3"));
+    assert!(stored.get_str("delta_link").is_none());
+
+    let rows = ingestor
+        .store()
+        .page(&PageQuery {
+            limit: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    let row = |native: &str| rows.iter().find(|r| r.native_id == native).unwrap();
+    assert_eq!(row("m4").folder.as_deref(), Some("inbox"));
+    assert_eq!(row("s2").folder.as_deref(), Some("sentitems"));
+}
+
+#[tokio::test]
+async fn legacy_cursor_migrates_and_new_folder_backfills_without_reconcile() {
+    let server = FakeGraph::spawn();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // A pre-existing item the new folder's backfill does not return:
+    // incremental backfill must not reconcile it away.
+    let mut keep = one_place_sdk::Item::new(
+        one_place_sdk::ItemKey::new("work-mail", "keep"),
+        one_place_sdk::EventKind::Mail,
+    );
+    keep.title = "keep me".into();
+    keep.occurred_at = "2026-12-18T09:00:00Z".parse().unwrap();
+    ingestor
+        .handle(PluginOutput::Batch(
+            one_place_sdk::SyncBatch::new("work-mail", None, vec![keep], vec![], None).unwrap(),
+        ))
+        .unwrap();
+
+    // Legacy single-folder cursor: top-level delta_link for inbox.
+    let mut cursor = one_place_sdk::Cursor::new();
+    cursor.set(
+        "delta_link",
+        format!(
+            "{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A2",
+            server.base_url()
+        ),
+    );
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        cursor,
+                        Some(&["inbox", "sentitems"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut items = Vec::new();
+    let mut migrated = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !migrated {
+        assert!(std::time::Instant::now() < deadline, "no migration batches");
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                assert!(batch.snapshot_id.is_none(), "migration path is incremental");
+                if let Some(cursor) = &batch.cursor {
+                    migrated = cursor.get_str("folders.sentitems.delta_link").is_some();
+                }
+                for item in &batch.items {
+                    items.push((item.key.native_id.clone(), item.folder.clone()));
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("legacy cursor must not trigger a full snapshot")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(items.contains(&("s1".to_owned(), Some("sentitems".to_owned()))));
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    assert!(stored
+        .get_str("folders.inbox.delta_link")
+        .unwrap()
+        .contains("A2"));
+    assert!(stored
+        .get_str("folders.sentitems.delta_link")
+        .unwrap()
+        .contains("S2"));
+    assert!(
+        stored.get_str("delta_link").is_none(),
+        "legacy link removed on write"
+    );
+    assert!(
+        ingestor
+            .store()
+            .get_item("work-mail", "keep")
+            .unwrap()
+            .is_some(),
+        "incremental backfill never reconciles/deletes"
+    );
+}
+
+/// Regression (review HIGH): with folders=[sentitems, inbox] and a
+/// legacy-only cursor, the link-less sentitems folder commits first.
+/// The legacy top-level `delta_link` must survive that commit — if the
+/// inbox sweep then fails, restart must resume inbox from the legacy
+/// link instead of silently skipping every change since it.
+#[tokio::test]
+async fn legacy_link_survives_earlier_folder_commit_before_inbox_sweeps() {
+    let server = FakeGraph::spawn();
+    let state = Arc::clone(&server.state);
+    // Fail the inbox delta: the sweep errors after sentitems committed.
+    state.fail_inbox_delta.store(true, Ordering::SeqCst);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    let legacy_link = format!(
+        "{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=LEGACY-A1",
+        server.base_url()
+    );
+    let mut cursor = one_place_sdk::Cursor::new();
+    cursor.set("delta_link", legacy_link.clone());
+
+    let (_control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            // No expect: the failing inbox sweep propagates out of
+            // run() — that IS the crash stand-in.
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        cursor,
+                        Some(&["sentitems", "inbox"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+        })
+    };
+
+    // sentitems (link-less, first in order) backfills + commits its
+    // latest link while the inbox sweep is failing. Consume until the
+    // sentitems commit lands in the ingestor.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut committed: Option<one_place_sdk::Cursor> = None;
+    while committed.is_none() {
+        assert!(std::time::Instant::now() < deadline, "no sentitems commit");
+        let output = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        if let PluginOutput::Batch(batch) = output {
+            if let Some(c) = batch.cursor.clone() {
+                if c.get_str("folders.sentitems.delta_link").is_some() {
+                    committed = Some(c);
+                }
+            }
+            ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+        }
+    }
+    let persisted = committed.expect("sentitems commit captured");
+
+    // The bug: this commit used to delete the legacy top-level link,
+    // losing the inbox delta position before inbox ever swept.
+    assert_eq!(
+        persisted.get_str("delta_link"),
+        Some(legacy_link.as_str()),
+        "legacy inbox link survives the earlier folder's commit"
+    );
+    assert!(persisted
+        .get_str("folders.sentitems.delta_link")
+        .unwrap()
+        .contains("S2"));
+
+    // The failing inbox sweep ends the initial run with the transport
+    // error (the crash stand-in) — no shutdown needed.
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+    assert!(result.is_err(), "inbox 500 ends the run: {result:?}");
+
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    assert_eq!(
+        stored.get_str("delta_link"),
+        Some(legacy_link.as_str()),
+        "persisted cursor still carries the legacy inbox position"
+    );
+
+    // Restart healthy: inbox must resume from the legacy link (a delta
+    // sweep, not a backfill-anchored-at-latest that would skip the
+    // item knowledge between LEGACY-A1 and now), and only then is the
+    // legacy key dropped.
+    state.fail_inbox_delta.store(false, Ordering::SeqCst);
+    state.new_mail.store(true, Ordering::SeqCst);
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        stored,
+                        Some(&["sentitems", "inbox"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    let mut saw_new_inbox = false;
+    let mut migrated = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_new_inbox && migrated) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no resumed inbox delta batch"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                if batch
+                    .items
+                    .iter()
+                    .any(|i| i.key.native_id == "m4" && i.folder.as_deref() == Some("inbox"))
+                {
+                    saw_new_inbox = true;
+                }
+                if let Some(c) = &batch.cursor {
+                    migrated = c.get_str("folders.inbox.delta_link").is_some()
+                        && c.get("delta_link").is_none();
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("legacy link must resume via delta, not a fresh snapshot")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    let stored = ingestor.store().load_cursor("work-mail").unwrap().unwrap();
+    assert!(
+        stored
+            .get_str("folders.inbox.delta_link")
+            .unwrap()
+            .contains("A3"),
+        "inbox resumed from legacy and advanced its own link"
+    );
+    assert!(
+        stored.get_str("delta_link").is_none(),
+        "legacy key dropped only after the legacy folder committed"
+    );
 }
