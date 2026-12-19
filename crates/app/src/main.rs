@@ -317,6 +317,7 @@ impl App {
             instance: self.source.clone(),
             kind: self.kind_filter,
             conversation_id: self.conversation.clone(),
+            ascending: false,
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,

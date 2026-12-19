@@ -111,8 +111,11 @@ pub struct ConversationSummary {
 }
 
 /// Keyset position: (occurred_at, instance, native_id). The next page
-/// returns rows strictly after this triple in inbox order
-/// (`occurred_at DESC, instance DESC, native_id DESC`).
+/// returns rows strictly after this triple in the requested order:
+/// inbox order (`occurred_at DESC, instance DESC, native_id DESC`) by
+/// default, or chronological (`ASC, ASC, ASC`) when
+/// `PageQuery.ascending` is set — callers pass the last row of the
+/// previous page either way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keyset {
     pub occurred_at: String,
@@ -661,6 +664,13 @@ pub struct PageQuery {
     pub attention_only: bool,
     /// Include dismissed items (default pages exclude them).
     pub include_dismissed: bool,
+    /// Order direction. `false` (the default) is inbox order —
+    /// `occurred_at DESC, instance DESC, native_id DESC`. `true` is
+    /// chronological order (all three `ASC`) for reading a
+    /// conversation oldest-first. `before` is a keyset position in
+    /// either direction: the comparison flips with the order, so
+    /// callers page through either way by passing the last page row.
+    pub ascending: bool,
     pub before: Option<Keyset>,
     pub limit: u32,
 }
@@ -722,12 +732,23 @@ impl Store {
                 sql.push_str(" AND i.attention = 1");
             }
             if let Some(before) = &query.before {
-                sql.push_str(" AND (i.occurred_at, i.instance, i.native_id) < (?, ?, ?)");
+                // `before` is a keyset position, not a direction: rows
+                // strictly after this triple in the requested order, so
+                // the comparison flips with `ascending`.
+                sql.push_str(if query.ascending {
+                    " AND (i.occurred_at, i.instance, i.native_id) > (?, ?, ?)"
+                } else {
+                    " AND (i.occurred_at, i.instance, i.native_id) < (?, ?, ?)"
+                });
                 params.push(Box::new(before.occurred_at.clone()));
                 params.push(Box::new(before.instance.clone()));
                 params.push(Box::new(before.native_id.clone()));
             }
-            sql.push_str(" ORDER BY i.occurred_at DESC, i.instance DESC, i.native_id DESC LIMIT ?");
+            sql.push_str(if query.ascending {
+                " ORDER BY i.occurred_at ASC, i.instance ASC, i.native_id ASC LIMIT ?"
+            } else {
+                " ORDER BY i.occurred_at DESC, i.instance DESC, i.native_id DESC LIMIT ?"
+            });
             params.push(Box::new(query.limit.clamp(1, MAX_BATCH_ITEMS as u32)));
 
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -1344,6 +1365,137 @@ mod tests {
                 .map(|r| r.native_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["b", "x", "a"]
+        );
+    }
+
+    #[test]
+    fn page_ascending_reads_oldest_first_and_keysets_walk_forward() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        // Chronological order is a(+0m) < x(+5m, gl) < b(+10m) < c(+20m)
+        // < d(+30m), with a same-timestamp tie at +10m broken by native_id.
+        let mut rows: Vec<(&str, &str, i64)> = vec![
+            ("gh", "a", 0),
+            ("gh", "b", 10),
+            ("gh", "b-tie", 10),
+            ("gh", "c", 20),
+            ("gh", "d", 30),
+            ("gl", "x", 5),
+        ];
+        for (instance, native, mins) in rows.drain(..) {
+            let mut it = item(instance, native, "t");
+            it.occurred_at = base + chrono::Duration::minutes(mins);
+            write(&store, &it, 1);
+        }
+
+        let asc = |before: Option<Keyset>, limit: u32| {
+            store
+                .page(&PageQuery {
+                    ascending: true,
+                    before,
+                    limit,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+
+        // Whole range, oldest first.
+        let all = asc(None, 10);
+        assert_eq!(
+            all.iter().map(|r| r.native_id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "x", "b", "b-tie", "c", "d"],
+            "chronological: occurred_at ASC, ties by instance/native_id ASC"
+        );
+
+        // Keyset walks forward: each page continues strictly after the
+        // last row of the previous one, including across the tie.
+        let first = asc(None, 2);
+        assert_eq!(
+            first
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "x"]
+        );
+        let mid = first.last().unwrap();
+        let second = asc(
+            Some(Keyset {
+                occurred_at: to_rfc3339(mid.occurred_at),
+                instance: mid.instance.clone(),
+                native_id: mid.native_id.clone(),
+            }),
+            2,
+        );
+        assert_eq!(
+            second
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "b-tie"],
+            "tie at +10m resolved by native_id ASC across the page seam"
+        );
+        let mid2 = second.last().unwrap();
+        let third = asc(
+            Some(Keyset {
+                occurred_at: to_rfc3339(mid2.occurred_at),
+                instance: mid2.instance.clone(),
+                native_id: mid2.native_id.clone(),
+            }),
+            10,
+        );
+        assert_eq!(
+            third
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c", "d"]
+        );
+
+        // The descending default is untouched by the new field.
+        let desc = store
+            .page(&PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(desc.first().unwrap().native_id, "d");
+        assert_eq!(asc(None, 10).first().unwrap().native_id, "a");
+    }
+
+    #[test]
+    fn page_ascending_within_conversation() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(3);
+        for (i, (native, conv)) in [
+            ("a", Some("C1")),
+            ("b", Some("C1")),
+            ("c", Some("C2")),
+            ("d", Some("C1")),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut it = item("slack", native, "t");
+            it.occurred_at = base + chrono::Duration::minutes(i as i64 * 10);
+            it.conversation_id = conv.map(str::to_owned);
+            it.context_label = conv.map(|_| "#eng".to_owned());
+            write(&store, &it, 1);
+        }
+
+        let page = store
+            .page(&PageQuery {
+                conversation_id: Some("C1".into()),
+                ascending: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("ascending C1");
+        assert_eq!(
+            page.iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "d"],
+            "conversation members oldest-first, other conversations excluded"
         );
     }
 
