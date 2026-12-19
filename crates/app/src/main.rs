@@ -97,6 +97,9 @@ enum Message {
     ToggleUnreadOnly,
     OpenUrl(String),
     DismissSelected,
+    OpenInSource,
+    ToggleSidebar,
+    ToggleDetail,
     ToggleTheme,
     ToggleReducedMotion,
     TogglePalette,
@@ -138,6 +141,12 @@ enum CommandAction {
     ToggleMotion,
     ToggleSettings,
     ToggleSearch,
+    ToggleSidebar,
+    ToggleDetail,
+    ToggleUnreadOnly,
+    DismissSelected,
+    OpenInSource,
+    ToggleSourceEnabled(String),
 }
 
 /// One pending plugin login flow, shown as a modal.
@@ -187,6 +196,8 @@ struct App {
 
     dark: bool,
     reduced_motion: bool,
+    /// Left-rail visibility; everything in the rail is also in Cmd+K.
+    sidebar_open: bool,
 
     palette_open: bool,
     palette_input: String,
@@ -248,6 +259,7 @@ impl App {
         let config = load_or_seed_config();
         let dark = config.ui.theme.as_deref() == Some("dark");
         let reduced_motion = config.ui.reduced_motion.unwrap_or(false);
+        let sidebar_open = config.ui.sidebar_open.unwrap_or(true);
 
         let mut app_ui = Self {
             app,
@@ -271,6 +283,7 @@ impl App {
             detail_md: Vec::new(),
             dark,
             reduced_motion,
+            sidebar_open,
             palette_open: false,
             palette_input: String::new(),
             palette_selected: 0,
@@ -308,6 +321,7 @@ impl App {
             "light".into()
         });
         config.ui.reduced_motion = Some(self.reduced_motion);
+        config.ui.sidebar_open = Some(self.sidebar_open);
         match one_place_core::config::Config::default_path() {
             Ok(path) => {
                 if let Err(e) = config.save_to(&path) {
@@ -508,11 +522,47 @@ impl App {
                 action: CommandAction::SelectSource(None),
             },
             Command {
+                label: if self.sidebar_open {
+                    "Hide sidebar".into()
+                } else {
+                    "Show sidebar".into()
+                },
+                action: CommandAction::ToggleSidebar,
+            },
+            Command {
+                label: if self.detail_open {
+                    "Close reader".into()
+                } else {
+                    "Open reader".into()
+                },
+                action: CommandAction::ToggleDetail,
+            },
+            Command {
+                label: if self.unread_only {
+                    "Show read and unread".into()
+                } else {
+                    "Show unread only".into()
+                },
+                action: CommandAction::ToggleUnreadOnly,
+            },
+            Command {
+                label: "Dismiss selected".into(),
+                action: CommandAction::DismissSelected,
+            },
+            Command {
+                label: "Open selected in source".into(),
+                action: CommandAction::OpenInSource,
+            },
+            Command {
                 label: "Mark everything read".into(),
                 action: CommandAction::MarkAllRead,
             },
             Command {
                 label: "Open settings".into(),
+                action: CommandAction::ToggleSettings,
+            },
+            Command {
+                label: "Add a source…".into(),
                 action: CommandAction::ToggleSettings,
             },
             Command {
@@ -537,9 +587,23 @@ impl App {
             },
         ];
         for (instance, _, _) in self.rail_sources() {
+            // Disabled sources stay out of navigation; they are only
+            // reachable through their enable command below.
+            let enabled = self
+                .config
+                .sources
+                .get(&instance)
+                .is_some_and(|s| s.enabled);
+            if enabled {
+                commands.push(Command {
+                    label: format!("Go to {instance}"),
+                    action: CommandAction::SelectSource(Some(instance.clone())),
+                });
+            }
+            let verb = if enabled { "Disable" } else { "Enable" };
             commands.push(Command {
-                label: format!("Go to {instance}"),
-                action: CommandAction::SelectSource(Some(instance)),
+                label: format!("{verb} {instance}"),
+                action: CommandAction::ToggleSourceEnabled(instance),
             });
         }
         for (kind, label) in [
@@ -725,6 +789,19 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             state.unread_only = !state.unread_only;
             state.selected = 0;
             state.reload();
+        }
+        Message::ToggleSidebar => {
+            state.sidebar_open = !state.sidebar_open;
+            state.persist_ui_prefs();
+        }
+        Message::ToggleDetail => {
+            let open = !state.detail_open;
+            state.set_detail(open);
+        }
+        Message::OpenInSource => {
+            if let Some(url) = state.selected_row().and_then(|row| row.url.clone()) {
+                return update(state, Message::OpenUrl(url));
+            }
         }
         Message::OpenUrl(url) => one_place_core::auth::open_browser(&url),
         Message::TogglePalette => return state.toggle_palette(),
@@ -916,6 +993,9 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 Key::Character(ref ch) if command && ch.as_str() == "," => {
                     return update(state, Message::ToggleSettings);
                 }
+                Key::Character(ref ch) if command && ch.as_str() == "b" => {
+                    return update(state, Message::ToggleSidebar);
+                }
                 Key::Character(ref ch) => match ch.as_str() {
                     "r" => return update(state, Message::Refresh),
                     "d" => return update(state, Message::DismissSelected),
@@ -957,6 +1037,12 @@ impl CommandAction {
             Self::ToggleMotion => Message::ToggleReducedMotion,
             Self::ToggleSettings => Message::ToggleSettings,
             Self::ToggleSearch => Message::ToggleSearch,
+            Self::ToggleSidebar => Message::ToggleSidebar,
+            Self::ToggleDetail => Message::ToggleDetail,
+            Self::ToggleUnreadOnly => Message::ToggleUnreadOnly,
+            Self::DismissSelected => Message::DismissSelected,
+            Self::OpenInSource => Message::OpenInSource,
+            Self::ToggleSourceEnabled(instance) => Message::SettingsToggleSource(instance),
         }
     }
 }
@@ -1440,7 +1526,7 @@ fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-fn header(state: &App, t: Tokens) -> Element<'_, Message> {
+fn header(_state: &App, t: Tokens) -> Element<'_, Message> {
     let logo = container(text("1").size(13).font(Font {
         weight: iced::font::Weight::Bold,
         ..Font::DEFAULT
@@ -1457,47 +1543,26 @@ fn header(state: &App, t: Tokens) -> Element<'_, Message> {
         ..Default::default()
     });
 
-    let titles = column![
-        text("One Place").size(15).font(Font {
+    // Minimal chrome: everything else lives behind Cmd+K (search,
+    // refresh, theme, motion) or its one-key shortcut.
+    let bar = row![
+        logo,
+        text("One Place").size(14).font(Font {
             weight: iced::font::Weight::Bold,
             ..Font::DEFAULT
         }),
-        text("Everything that needs you, in one window").size(12),
-    ]
-    .spacing(0);
-
-    let theme_label = if state.dark {
-        "☀ Light (t)"
-    } else {
-        "☾ Dark (t)"
-    };
-    let motion_label = if state.reduced_motion {
-        "Motion: off"
-    } else {
-        "Motion: on"
-    };
-
-    let bar = row![
-        logo,
-        titles,
         space::horizontal(),
-        button(text("⌕ Search (/)").size(12)).on_press(Message::ToggleSearch),
-        button(text("⌘K Commands").size(12)).on_press(Message::TogglePalette),
-        button(text("⟳ Refresh (r)").size(12)).on_press(Message::Refresh),
-        button(text(motion_label).size(12))
-            .on_press(Message::ToggleReducedMotion)
-            .padding([6, 10]),
-        button(text(theme_label).size(12))
-            .on_press(Message::ToggleTheme)
-            .padding([6, 10]),
+        button(text("⌘K").size(12).color(t.faint))
+            .on_press(Message::TogglePalette)
+            .padding([4, 8]),
     ]
-    .spacing(12)
+    .spacing(10)
     .align_y(Alignment::Center)
     .padding(Padding {
-        top: 12.0,
-        right: 18.0,
-        bottom: 12.0,
-        left: 18.0,
+        top: 8.0,
+        right: 14.0,
+        bottom: 8.0,
+        left: 14.0,
     });
 
     container(bar)
@@ -1528,7 +1593,11 @@ fn main_row(state: &App, t: Tokens) -> Element<'_, Message> {
         DETAIL_WIDTH * progress
     };
 
-    let mut panes: Vec<Element<'_, Message>> = vec![rail(state, t), inbox_pane(state, t)];
+    let mut panes: Vec<Element<'_, Message>> = Vec::new();
+    if state.sidebar_open {
+        panes.push(rail(state, t));
+    }
+    panes.push(inbox_pane(state, t));
 
     if detail_width > 0.5 {
         panes.push(detail_pane(state, t, detail_width));
@@ -1816,7 +1885,7 @@ fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
             }),
             text(
                 "↑↓ navigate · Enter open · u unread-only · d dismiss · \
-                 / search · 1–9 sources · r refresh · t theme",
+                 / search · ⌘B sidebar · ⌘K commands · 1–9 sources",
             )
             .size(12)
             .color(t.faint),
@@ -2300,7 +2369,120 @@ fn humanize_age(when: &chrono::DateTime<chrono::Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_options_fields;
+    use super::{parse_options_fields, Animation, App};
+    use crate::{AppService, Store, Supervisor};
+    use std::sync::Arc;
+
+    // palette_commands only reads plain fields; build a bare App
+    // without touching the host (no store/supervisor) for the test.
+    fn bare_app() -> App {
+        use one_place_core::config::{Config, SourceConfig};
+        use std::collections::BTreeMap;
+        let mut sources: BTreeMap<String, SourceConfig> = BTreeMap::new();
+        sources.insert(
+            "slack-acme".into(),
+            SourceConfig {
+                plugin: "slack".into(),
+                enabled: true,
+                options: Default::default(),
+            },
+        );
+        sources.insert(
+            "demo".into(),
+            SourceConfig {
+                plugin: "mock".into(),
+                enabled: false,
+                options: Default::default(),
+            },
+        );
+        let store = std::sync::Arc::new(Store::open(None).unwrap());
+        let (service, ingestor) = AppService::with_ingestor(Arc::clone(&store));
+        let service = Arc::new(service);
+        App {
+            app: Arc::clone(&service),
+            supervisor: Arc::new(Supervisor::new(
+                Arc::clone(&store),
+                Arc::clone(&service),
+                Arc::new(ingestor),
+            )),
+            config: Config {
+                sources,
+                ..Default::default()
+            },
+            rows: Vec::new(),
+            counts: Default::default(),
+            health: Vec::new(),
+            detail: None,
+            searching: false,
+            search_input: String::new(),
+            search_count: 0,
+            source: None,
+            kind_filter: None,
+            unread_only: false,
+            selected: 0,
+            detail_open: false,
+            detail_slide: Animation::new(false),
+            detail_md: Vec::new(),
+            dark: false,
+            reduced_motion: false,
+            sidebar_open: true,
+            palette_open: false,
+            palette_input: String::new(),
+            palette_selected: 0,
+            settings_open: false,
+            settings_form: Default::default(),
+            pending_auth: None,
+            error: None,
+        }
+    }
+
+    fn labels(app: &App) -> Vec<String> {
+        app.palette_commands()
+            .into_iter()
+            .map(|c| c.label)
+            .collect()
+    }
+
+    #[test]
+    fn palette_covers_shell_and_reader_toggles() {
+        let mut app = bare_app();
+        let ls = labels(&app);
+        for expected in [
+            "Hide sidebar",
+            "Open reader",
+            "Show unread only",
+            "Dismiss selected",
+            "Open selected in source",
+            "Add a source…",
+            "Go to slack-acme",
+            "Disable slack-acme",
+        ] {
+            assert!(ls.iter().any(|l| l == expected), "missing {expected:?} in {ls:?}");
+        }
+        app.sidebar_open = false;
+        app.detail_open = true;
+        app.unread_only = true;
+        let ls = labels(&app);
+        for expected in ["Show sidebar", "Close reader", "Show read and unread"] {
+            assert!(ls.iter().any(|l| l == expected), "missing {expected:?} in {ls:?}");
+        }
+    }
+
+    #[test]
+    fn palette_hides_disabled_sources_from_navigation() {
+        let app = bare_app();
+        let cmds = app.palette_commands();
+        assert!(
+            !cmds.iter().any(|c| c.label == "Go to demo"),
+            "disabled source must not be navigable: {:?}",
+            cmds.iter().map(|c| &c.label).collect::<Vec<_>>()
+        );
+        assert!(
+            cmds.iter().any(|c| c.label == "Enable demo"
+                && matches!(c.action, super::CommandAction::ToggleSourceEnabled(ref i) if i == "demo")),
+            "disabled source needs an Enable command"
+        );
+    }
 
     #[test]
     fn options_fields_parse_types_and_skip_empties() {
