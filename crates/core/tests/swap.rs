@@ -167,7 +167,7 @@ async fn wait_for_instance(
             tokio::time::Instant::now() < deadline,
             "timed out seeding {instance}"
         );
-        let counts = app.counts(Some(instance)).unwrap();
+        let counts = app.counts(Some(instance), &None).unwrap();
         let rows = app
             .page(&PageQuery {
                 instance: Some(instance.to_owned()),
@@ -231,7 +231,7 @@ async fn gitlab_github_swap_via_config_without_restart() {
     assert_eq!(gl_total, 2);
     assert_eq!(gl_rows[0].instance, "gitlab-work");
     // GitHub never ran.
-    assert_eq!(app.counts(Some("github-work")).unwrap().total, 0);
+    assert_eq!(app.counts(Some("github-work"), &None).unwrap().total, 0);
     assert_eq!(
         app.source_health()
             .unwrap()
@@ -279,7 +279,7 @@ async fn gitlab_github_swap_via_config_without_restart() {
         })
         .unwrap();
     assert_eq!(gl_after.len(), 2, "disabled instance keeps its items");
-    assert_eq!(app.counts(Some("gitlab-work")).unwrap().unread, 2);
+    assert_eq!(app.counts(Some("gitlab-work"), &None).unwrap().unread, 2);
 
     // And back again (round trip).
     supervisor.apply_config(&config_a).await;

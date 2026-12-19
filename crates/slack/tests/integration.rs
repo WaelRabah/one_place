@@ -725,7 +725,7 @@ async fn socket_mode_delivers_live_events_unread_and_advances_watermarks() {
             .into_iter()
             .find(|r| r.native_id.contains(needle))
     };
-    let store_count = |ingestor: &Ingestor| ingestor.store().counts(None).unwrap().total;
+    let store_count = |ingestor: &Ingestor| ingestor.store().counts(None, &None).unwrap().total;
 
     // A re-delivery of the backfilled parent (same native_id): its
     // content is identical, so the store no-ops it (and the socket
@@ -985,7 +985,7 @@ async fn delta_paginates_beyond_200_with_zero_loss_and_watermark_at_max() {
 
     // Store agrees: C1 holds every delta message (counts() is unclamped;
     // page() itself clamps to 500 rows).
-    let total = ingestor.store().counts(None).unwrap().total;
+    let total = ingestor.store().counts(None, &None).unwrap().total;
     assert_eq!(total, 451, "450 C1 + 1 default DM delta");
     let rows = store_page(&ingestor, 500);
     let c1_rows: Vec<_> = rows
@@ -1116,7 +1116,7 @@ async fn delta_page_failure_leaves_watermark_unchanged() {
     // two polls) + the DM (its watermark was unset in the start cursor,
     // so its single default message arrives once per poll as an upsert
     // of the same native_id — one row).
-    let total = ingestor.store().counts(None).unwrap().total;
+    let total = ingestor.store().counts(None, &None).unwrap().total;
     assert_eq!(
         total, 451,
         "zero loss after heal (450 C1 + 1 DM deduplicated)"
@@ -1206,7 +1206,7 @@ async fn emitted_batches_never_exceed_400_and_store_matches() {
     assert_eq!(total_items, 1001, "1000 bulk + 1 default DM");
 
     // counts() is unclamped (page() itself clamps to 500 rows).
-    let total = ingestor.store().counts(None).unwrap().total;
+    let total = ingestor.store().counts(None, &None).unwrap().total;
     assert_eq!(
         total as usize, 1001,
         "store count consistent with emitted batches"
@@ -1523,7 +1523,7 @@ async fn backfill_stores_conversation_id_and_context_label() {
     }
 
     // The roll-up groups both conversations with S1b labels.
-    let convs = store.conversations(Some("slack-acme")).unwrap();
+    let convs = store.conversations(Some("slack-acme"), &None).unwrap();
     let ids: Vec<&str> = convs.iter().map(|c| c.conversation_id.as_str()).collect();
     assert!(ids.contains(&"C1") && ids.contains(&"D1"), "got {ids:?}");
     let c1 = convs.iter().find(|c| c.conversation_id == "C1").unwrap();
@@ -1681,7 +1681,7 @@ async fn truncated_backfill_retries_as_read_and_completed_channel_not_refetched(
     // retry arrived as history (staged snapshot semantics), so no
     // row was version-bumped into unread. (Before the fix this was
     // the unread flood: 450 rows unread.)
-    let counts = ingestor.store().counts(None).unwrap();
+    let counts = ingestor.store().counts(None, &None).unwrap();
     assert_eq!(counts.total, 451, "450 A + 1 DM");
     assert_eq!(
         counts.unread, 0,

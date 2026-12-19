@@ -86,23 +86,40 @@ impl AppService {
         self.inner.store.page(query)
     }
 
-    pub fn counts(&self, instance: Option<&str>) -> Result<Counts> {
-        self.inner.store.counts(instance)
+    /// `enabled`: the unified-view allowlist (`None` = all, `Some([])`
+    /// = zeros); ignored when `instance` names a single source.
+    pub fn counts(&self, instance: Option<&str>, enabled: &Option<Vec<String>>) -> Result<Counts> {
+        self.inner.store.counts(instance, enabled)
     }
 
     /// Conversation roll-ups, optionally restricted to one source
     /// instance: latest activity first, unread/attention counts per
-    /// conversation (dismissed items excluded).
-    pub fn conversations(&self, source: Option<&str>) -> Result<Vec<ConversationSummary>> {
-        self.inner.store.conversations(source)
+    /// conversation (dismissed items excluded). `enabled` is the
+    /// unified-view allowlist, same tri-state contract as `counts`
+    /// (`None` = all, `Some(list)` = those only, `Some([])` = nothing);
+    /// it composes with `source` — a non-allowlisted instance's
+    /// conversations never appear, even when named explicitly.
+    pub fn conversations(
+        &self,
+        source: Option<&str>,
+        enabled: &Option<Vec<String>>,
+    ) -> Result<Vec<ConversationSummary>> {
+        self.inner.store.conversations(source, enabled)
     }
 
     pub fn thread_for(&self, instance: &str, native_id: &str) -> Result<Vec<ItemRow>> {
         self.inner.store.thread_for(instance, native_id)
     }
 
-    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<ItemRow>> {
-        self.inner.store.search(query, limit)
+    /// `enabled`: SQL-side instance allowlist (`None` = all,
+    /// `Some([])` = no hits), applied before the limit.
+    pub fn search(
+        &self,
+        query: &str,
+        enabled: &Option<Vec<String>>,
+        limit: u32,
+    ) -> Result<Vec<ItemRow>> {
+        self.inner.store.search(query, enabled, limit)
     }
 
     pub fn item(&self, key: &ItemKey) -> Result<Option<ItemRow>> {
@@ -258,12 +275,12 @@ mod tests {
         service.mark_read(&ItemKey::new("gh", "1")).unwrap();
         assert!(matches!(events.try_recv(), Ok(HostEvent::InboxChanged)));
 
-        let counts = service.counts(None).unwrap();
+        let counts = service.counts(None, &None).unwrap();
         assert_eq!(counts.unread, 1);
         assert_eq!(counts.total, 2);
 
         service.mark_all_read(None).unwrap();
-        assert_eq!(service.counts(None).unwrap().unread, 0);
+        assert_eq!(service.counts(None, &None).unwrap().unread, 0);
     }
 
     #[test]
@@ -279,7 +296,7 @@ mod tests {
             .triage_thread("slack", "1000", TriageAction::Read)
             .unwrap();
         assert_eq!(touched, 2);
-        assert_eq!(service.counts(Some("slack")).unwrap().unread, 0);
+        assert_eq!(service.counts(Some("slack"), &None).unwrap().unread, 0);
 
         let dismissed = service
             .triage_thread("slack", "1000", TriageAction::Dismiss)
@@ -305,14 +322,17 @@ mod tests {
         feed(&ing, "slack", vec![parent, reply, other]);
 
         // conversations(): one summary per conversation, latest first.
-        let summaries = service.conversations(Some("slack")).unwrap();
+        let summaries = service.conversations(Some("slack"), &None).unwrap();
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].conversation_id, "C2");
         assert_eq!(summaries[0].label, "C2", "no context_label -> id fallback");
         assert_eq!(summaries[1].conversation_id, "C1");
         assert_eq!(summaries[1].label, "#eng");
         assert_eq!(summaries[1].unread, 2);
-        assert!(service.conversations(Some("nope")).unwrap().is_empty());
+        assert!(service
+            .conversations(Some("nope"), &None)
+            .unwrap()
+            .is_empty());
 
         // page() carries the conversation filter through.
         let c1 = service
@@ -334,14 +354,14 @@ mod tests {
             .mark_thread_read(&ItemKey::new("slack", "C1:1000"))
             .unwrap();
         assert!(matches!(events.try_recv(), Ok(HostEvent::InboxChanged)));
-        let after = service.conversations(Some("slack")).unwrap();
+        let after = service.conversations(Some("slack"), &None).unwrap();
         let c1_after = after
             .iter()
             .find(|c| c.conversation_id == "C1")
             .expect("C1 summary");
         assert_eq!(c1_after.unread, 0);
         // The other conversation is untouched.
-        assert_eq!(service.counts(Some("slack")).unwrap().unread, 1);
+        assert_eq!(service.counts(Some("slack"), &None).unwrap().unread, 1);
     }
 
     #[test]

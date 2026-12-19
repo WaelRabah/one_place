@@ -87,8 +87,9 @@ impl Triage {
     }
 
     /// Nudge an unread count without error for the "is there anything
-    /// left" check the UI uses after key actions.
+    /// left" check the UI uses after key actions. `None` instance =
+    /// every instance (no allowlist: triage counts are global truths).
     pub fn unread_count(&self, instance: Option<&str>) -> Result<u64> {
-        Ok(self.store.counts(instance)?.unread)
+        Ok(self.store.counts(instance, &None)?.unread)
     }
 }

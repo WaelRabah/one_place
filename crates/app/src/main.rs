@@ -14,10 +14,8 @@ mod theme;
 
 use std::sync::Arc;
 
-use iced::animation::{Animation, Easing};
 use iced::futures::SinkExt;
 use iced::keyboard::key::{Key, Named};
-use iced::time::Instant;
 use iced::widget::{
     button, column, container, markdown, row, rule, scrollable, space, stack, text, text_input,
 };
@@ -31,14 +29,15 @@ use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
 
 use theme::Tokens;
 
-/// Rail width from `mock.html` (`grid-template-columns: 190px 1fr 320px`).
-const RAIL_WIDTH: f32 = 190.0;
-const DETAIL_WIDTH: f32 = 320.0;
+/// Rail drawer width. The rail is an overlay drawer now, not a layout
+/// column — the inbox and the reader always span the full window width.
+const DRAWER_WIDTH: f32 = 190.0;
 const PAGE_SIZE: u32 = 100;
 
 const PALETTE_INPUT_ID: &str = "palette-input";
 const AUTH_INPUT_ID: &str = "auth-input";
 const SEARCH_INPUT_ID: &str = "search-input";
+const SETTINGS_INSTANCE_INPUT_ID: &str = "settings-instance-input";
 
 /// Plugins the Add-source form can create (registry ids).
 const KNOWN_PLUGINS: &[&str] = &["github", "gitlab", "slack", "graph-mail", "mock"];
@@ -86,8 +85,10 @@ fn load_or_seed_config() -> Config {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Key { key: Key, command: bool },
-    Tick,
+    Key {
+        key: Key,
+        command: bool,
+    },
     Host(HostEvent),
     SelectSource(Option<String>),
     SelectConversation(Option<String>),
@@ -99,6 +100,9 @@ enum Message {
     ToggleUnreadOnly,
     OpenUrl(String),
     DismissSelected,
+    OpenInSource,
+    ToggleSidebar,
+    ToggleDetail,
     ToggleTheme,
     ToggleReducedMotion,
     TogglePalette,
@@ -106,6 +110,8 @@ enum Message {
     PaletteExecute,
     // Settings (step 16).
     ToggleSettings,
+    /// Open Settings (never toggle-close) and focus the add-source form.
+    OpenSettingsAddSource,
     SettingsToggleSource(String),
     SettingsRemoveSource(String),
     SettingsPickPlugin(String),
@@ -140,7 +146,14 @@ enum CommandAction {
     ToggleTheme,
     ToggleMotion,
     ToggleSettings,
+    OpenSettingsAddSource,
     ToggleSearch,
+    ToggleSidebar,
+    ToggleDetail,
+    ToggleUnreadOnly,
+    DismissSelected,
+    OpenInSource,
+    ToggleSourceEnabled(String),
 }
 
 /// One pending plugin login flow, shown as a modal.
@@ -197,8 +210,6 @@ struct App {
     unread_only: bool,
     selected: usize,
     detail_open: bool,
-    /// Bool animation projected to a 0.0–1.0 slide factor.
-    detail_slide: Animation<bool>,
     /// Parsed markdown of the detail root, rebuilt with `reload_detail`.
     detail_md: Vec<markdown::Item>,
     /// Parsed markdown of EVERY detail thread row, aligned by index
@@ -208,6 +219,8 @@ struct App {
 
     dark: bool,
     reduced_motion: bool,
+    /// Left-rail visibility; everything in the rail is also in Cmd+K.
+    sidebar_open: bool,
 
     palette_open: bool,
     palette_input: String,
@@ -269,6 +282,7 @@ impl App {
         let config = load_or_seed_config();
         let dark = config.ui.theme.as_deref() == Some("dark");
         let reduced_motion = config.ui.reduced_motion.unwrap_or(false);
+        let sidebar_open = config.ui.sidebar_open.unwrap_or(true);
 
         let mut app_ui = Self {
             app,
@@ -290,13 +304,11 @@ impl App {
             unread_only: false,
             selected: 0,
             detail_open: false,
-            detail_slide: Animation::new(false)
-                .duration(std::time::Duration::from_millis(220))
-                .easing(Easing::EaseOutCubic),
             detail_md: Vec::new(),
             detail_mds: Vec::new(),
             dark,
             reduced_motion,
+            sidebar_open,
             palette_open: false,
             palette_input: String::new(),
             palette_selected: 0,
@@ -314,6 +326,7 @@ impl App {
     fn page_query(&self) -> PageQuery {
         PageQuery {
             instance: self.source.clone(),
+            enabled_instances: self.enabled_instance_filter(),
             kind: self.kind_filter,
             conversation_id: self.conversation.clone(),
             ascending: false,
@@ -325,8 +338,26 @@ impl App {
         }
     }
 
-    /// Re-query everything the UI shows. Cheap, indexed, and the single
-    /// source of truth for view state.
+    /// Instances currently enabled in config. Disabled sources keep
+    /// their stored history but vanish from views and navigation.
+    fn enabled_instance_names(&self) -> Vec<String> {
+        self.config
+            .sources
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The unified-view allowlist handed to the store. Always `Some`:
+    /// the app means the filter, so `Some(vec![])` (every source
+    /// disabled, or none configured) correctly shows nothing instead
+    /// of the store's unfiltered `None` default. An explicit source
+    /// selection bypasses it in the store.
+    fn enabled_instance_filter(&self) -> Option<Vec<String>> {
+        Some(self.enabled_instance_names())
+    }
+
     /// Persist ui preferences (theme, motion) into the config file so
     /// they survive restarts. Best effort: a read-only config path just
     /// logs.
@@ -338,6 +369,7 @@ impl App {
             "light".into()
         });
         config.ui.reduced_motion = Some(self.reduced_motion);
+        config.ui.sidebar_open = Some(self.sidebar_open);
         match one_place_core::config::Config::default_path() {
             Ok(path) => {
                 if let Err(e) = config.save_to(&path) {
@@ -350,13 +382,21 @@ impl App {
         }
     }
 
+    /// Re-query everything the UI shows. Cheap, indexed, and the single
+    /// source of truth for view state.
     fn reload(&mut self) {
         // Every reload goes back to the first page: paging resets and
         // the keyset cursor is recomputed from the fresh page below.
         self.next_before = None;
         self.exhausted = false;
         if self.searching && !self.search_input.trim().is_empty() {
-            match self.app.search(self.search_input.trim(), 200) {
+            // The store filters disabled instances in SQL, before the
+            // limit — no post-filtering that could starve results.
+            match self.app.search(
+                self.search_input.trim(),
+                &self.enabled_instance_filter(),
+                200,
+            ) {
                 Ok(rows) => {
                     if self.selected >= rows.len() {
                         self.selected = rows.len().saturating_sub(1);
@@ -384,18 +424,25 @@ impl App {
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
-        if let Ok(counts) = self.app.counts(self.source.as_deref()) {
+        if let Ok(counts) = self
+            .app
+            .counts(self.source.as_deref(), &self.enabled_instance_filter())
+        {
             self.counts = counts;
         }
         if let Ok(health) = self.app.source_health() {
             self.health = health;
         }
-        // Rail "Channels": roll-ups for the ACTIVE source only (None =
-        // all sources). Providers without conversation identity keep
-        // this empty, so the section never renders for them.
+        // Rail "Channels": roll-ups for the ACTIVE source (None = all
+        // enabled sources). The enabled allowlist composes with the
+        // source selection in the store, so a disabled source's
+        // conversations never leak into the unified rail (selecting
+        // one would open an empty inbox). Providers without
+        // conversation identity keep this empty, so the section never
+        // renders for them.
         self.conversations = self
             .app
-            .conversations(self.source.as_deref())
+            .conversations(self.source.as_deref(), &self.enabled_instance_filter())
             .unwrap_or_default();
         self.reload_detail();
         self.sync_config_toggle_state();
@@ -527,6 +574,21 @@ impl App {
         )
     }
 
+    /// Flip a source's enabled flag in config. Disabling the source
+    /// currently being viewed clears the selection first (like
+    /// removal): the store's explicit-instance bypass would otherwise
+    /// keep its history on screen in the unified view.
+    fn toggle_source_enabled(&mut self, instance: &str) {
+        let Some(source) = self.config.sources.get_mut(instance) else {
+            return;
+        };
+        source.enabled = !source.enabled;
+        if !source.enabled && self.source.as_deref() == Some(instance) {
+            self.source = None;
+            self.selected = 0;
+        }
+    }
+
     /// The Add-source form, parsed. `Err` carries a user-facing reason.
     fn parse_add_source(&self) -> Result<(String, SourceConfig), String> {
         let form = &self.settings_form;
@@ -581,16 +643,13 @@ impl App {
     }
 
     fn set_detail(&mut self, open: bool) {
+        // The reader is a full-window takeover: it flips instantly in
+        // both motion modes (no slide animation to gate on
+        // `reduced_motion` anymore).
         if open && self.rows.is_empty() {
             return;
         }
         self.detail_open = open;
-        let target = open;
-        if self.reduced_motion {
-            self.detail_slide = Animation::new(target);
-        } else {
-            self.detail_slide.go_mut(target, Instant::now());
-        }
         if open {
             if let Some(row) = self.selected_row() {
                 let key = one_place_sdk::item::ItemKey::new(&row.instance, &row.native_id);
@@ -648,12 +707,48 @@ impl App {
                 action: CommandAction::SelectConversation(None),
             },
             Command {
+                label: if self.sidebar_open {
+                    "Hide sidebar".into()
+                } else {
+                    "Show sidebar".into()
+                },
+                action: CommandAction::ToggleSidebar,
+            },
+            Command {
+                label: if self.detail_open {
+                    "Close reader".into()
+                } else {
+                    "Open reader".into()
+                },
+                action: CommandAction::ToggleDetail,
+            },
+            Command {
+                label: if self.unread_only {
+                    "Show read and unread".into()
+                } else {
+                    "Show unread only".into()
+                },
+                action: CommandAction::ToggleUnreadOnly,
+            },
+            Command {
+                label: "Dismiss selected".into(),
+                action: CommandAction::DismissSelected,
+            },
+            Command {
+                label: "Open selected in source".into(),
+                action: CommandAction::OpenInSource,
+            },
+            Command {
                 label: "Mark everything read".into(),
                 action: CommandAction::MarkAllRead,
             },
             Command {
                 label: "Open settings".into(),
                 action: CommandAction::ToggleSettings,
+            },
+            Command {
+                label: "Add a source…".into(),
+                action: CommandAction::OpenSettingsAddSource,
             },
             Command {
                 label: "Search everything".into(),
@@ -677,9 +772,23 @@ impl App {
             },
         ];
         for (instance, _, _) in self.rail_sources() {
+            // Disabled sources stay out of navigation; they are only
+            // reachable through their enable command below.
+            let enabled = self
+                .config
+                .sources
+                .get(&instance)
+                .is_some_and(|s| s.enabled);
+            if enabled {
+                commands.push(Command {
+                    label: format!("Go to {instance}"),
+                    action: CommandAction::SelectSource(Some(instance.clone())),
+                });
+            }
+            let verb = if enabled { "Disable" } else { "Enable" };
             commands.push(Command {
-                label: format!("Go to {instance}"),
-                action: CommandAction::SelectSource(Some(instance)),
+                label: format!("{verb} {instance}"),
+                action: CommandAction::ToggleSourceEnabled(instance),
             });
         }
         // One jump command per conversation of the active source —
@@ -743,7 +852,7 @@ fn current_theme(state: &App) -> Theme {
 }
 
 fn subscription(state: &App) -> Subscription<Message> {
-    let mut subs = vec![
+    let subs = vec![
         iced::event::listen_with(|event, _status, _window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 Some(Message::Key {
@@ -755,11 +864,6 @@ fn subscription(state: &App) -> Subscription<Message> {
         }),
         host_events(Arc::clone(&state.app)),
     ];
-
-    // The animation clock runs only while the detail pane is sliding.
-    if state.detail_slide.is_animating(Instant::now()) {
-        subs.push(iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::Tick));
-    }
 
     Subscription::batch(subs)
 }
@@ -821,16 +925,12 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::Tick => {}
         Message::ToggleTheme => {
             state.dark = !state.dark;
             state.persist_ui_prefs();
         }
         Message::ToggleReducedMotion => {
             state.reduced_motion = !state.reduced_motion;
-            if state.reduced_motion {
-                state.detail_slide = Animation::new(state.detail_open);
-            }
             state.persist_ui_prefs();
         }
         Message::SelectSource(source) => {
@@ -883,6 +983,19 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             state.selected = 0;
             state.reload();
         }
+        Message::ToggleSidebar => {
+            state.sidebar_open = !state.sidebar_open;
+            state.persist_ui_prefs();
+        }
+        Message::ToggleDetail => {
+            let open = !state.detail_open;
+            state.set_detail(open);
+        }
+        Message::OpenInSource => {
+            if let Some(url) = state.selected_row().and_then(|row| row.url.clone()) {
+                return update(state, Message::OpenUrl(url));
+            }
+        }
         Message::OpenUrl(url) => one_place_core::auth::open_browser(&url),
         Message::TogglePalette => return state.toggle_palette(),
         Message::PaletteInput(value) => {
@@ -906,10 +1019,16 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
         Message::ToggleSettings => {
             state.settings_open = !state.settings_open;
         }
+        Message::OpenSettingsAddSource => {
+            // Ensure-open (never toggle-close): land on the add-source
+            // form whatever state Settings was in.
+            state.settings_open = true;
+            return iced::widget::operation::focus(iced::widget::Id::new(
+                SETTINGS_INSTANCE_INPUT_ID,
+            ));
+        }
         Message::SettingsToggleSource(instance) => {
-            if let Some(source) = state.config.sources.get_mut(&instance) {
-                source.enabled = !source.enabled;
-            }
+            state.toggle_source_enabled(&instance);
             return state.apply_config_changes();
         }
         Message::SettingsRemoveSource(instance) => {
@@ -982,6 +1101,15 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             } else {
                 state.searching = true;
                 state.search_input.clear();
+                // Search ignores the conversation filter (FTS across
+                // the whole enabled corpus), so opening it must clear
+                // the filter like any other filter change — otherwise
+                // the rail keeps highlighting a channel the results
+                // ignore. Paging/selection reset mirrors
+                // `set_conversation`/`set_source`.
+                state.conversation = None;
+                state.next_before = None;
+                state.exhausted = false;
                 state.selected = 0;
                 state.reload();
                 return iced::widget::operation::focus(iced::widget::Id::new(SEARCH_INPUT_ID));
@@ -1044,9 +1172,13 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             if state.settings_open {
                 return match key {
                     Key::Named(Named::Escape) => update(state, Message::ToggleSettings),
-                    Key::Character(ref ch)
-                        if command && (ch.as_str() == "," || ch.as_str() == "k") =>
-                    {
+                    // Cmd+K must reach the palette from Settings too;
+                    // closing settings first keeps one route at a time.
+                    Key::Character(ref ch) if command && ch.as_str() == "k" => {
+                        state.settings_open = false;
+                        state.toggle_palette()
+                    }
+                    Key::Character(ref ch) if command && ch.as_str() == "," => {
                         update(state, Message::ToggleSettings)
                     }
                     _ => Task::none(),
@@ -1073,6 +1205,9 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 Key::Character(ref ch) if command && ch.as_str() == "," => {
                     return update(state, Message::ToggleSettings);
                 }
+                Key::Character(ref ch) if command && ch.as_str() == "b" => {
+                    return update(state, Message::ToggleSidebar);
+                }
                 Key::Character(ref ch) => match ch.as_str() {
                     "r" => return update(state, Message::Refresh),
                     "d" => return update(state, Message::DismissSelected),
@@ -1085,7 +1220,13 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                         if let Ok(digit) = other.parse::<usize>() {
                             if (1..=9).contains(&digit) {
                                 let index = digit - 1;
-                                let sources = state.rail_sources();
+                                let sources: Vec<_> = state
+                                    .rail_sources()
+                                    .into_iter()
+                                    .filter(|(name, _, _)| {
+                                        state.config.sources.get(name).is_some_and(|s| s.enabled)
+                                    })
+                                    .collect();
                                 if index < sources.len() {
                                     let instance = sources[index].0.clone();
                                     state.set_source(Some(instance));
@@ -1114,7 +1255,14 @@ impl CommandAction {
             Self::ToggleTheme => Message::ToggleTheme,
             Self::ToggleMotion => Message::ToggleReducedMotion,
             Self::ToggleSettings => Message::ToggleSettings,
+            Self::OpenSettingsAddSource => Message::OpenSettingsAddSource,
             Self::ToggleSearch => Message::ToggleSearch,
+            Self::ToggleSidebar => Message::ToggleSidebar,
+            Self::ToggleDetail => Message::ToggleDetail,
+            Self::ToggleUnreadOnly => Message::ToggleUnreadOnly,
+            Self::DismissSelected => Message::DismissSelected,
+            Self::OpenInSource => Message::OpenInSource,
+            Self::ToggleSourceEnabled(instance) => Message::SettingsToggleSource(instance),
         }
     }
 }
@@ -1146,6 +1294,15 @@ impl App {
             self.palette_selected = next;
         }
     }
+
+    /// The `[start, end)` slice of `len` rows (at most `window` tall)
+    /// that keeps `selected` visible. The window follows the selection
+    /// instead of pinning to the head of the list, so arrowing past
+    /// row 9 (or wrapping off the end) never moves the highlight
+    /// off-screen. Pure, so the overlay and tests share it.
+    fn palette_window(&self, len: usize, window: usize) -> (usize, usize) {
+        palette_window(self.palette_selected, len, window)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,15 +1312,19 @@ impl App {
 fn view(state: &App) -> Element<'_, Message> {
     let tokens = Tokens::for_theme(&current_theme(state));
 
-    // Settings is a route, not an overlay: the rail stays for
-    // orientation, the inbox pane swaps for the settings pane.
-    let middle = if state.settings_open {
-        settings_pane(state, tokens)
+    // Routes below the single top strip:
+    // - Settings replaces the inbox but keeps the rail drawer available
+    //   (Cmd+B) for source orientation.
+    // - The reader is a full-window takeover (rail + inbox gone).
+    // - Otherwise the inbox is full-width, with the rail drawer laid
+    //   over its left edge when the user opts in via Cmd+B.
+    let middle = if state.detail_open && !state.settings_open {
+        reader_view(state, tokens)
     } else {
         main_row(state, tokens)
     };
 
-    let body = column![header(state, tokens), middle, status_bar(state, tokens),]
+    let body = column![top_strip(state, tokens), middle]
         .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -1332,6 +1493,7 @@ fn settings_pane<'a>(state: &'a App, t: Tokens) -> Element<'a, Message> {
             "Instance name (e.g. github-work)",
             &state.settings_form.instance
         )
+        .id(iced::widget::Id::new(SETTINGS_INSTANCE_INPUT_ID))
         .on_input(Message::SettingsInstanceInput)
         .size(13)
         .padding([8, 10]),
@@ -1515,6 +1677,25 @@ fn auth_modal<'a>(state: &'a App, t: Tokens) -> Element<'a, Message> {
     .into()
 }
 
+/// Rows shown in the palette at once.
+const PALETTE_WINDOW: usize = 9;
+
+/// `[start, end)` window of `window` rows over `len` commands that
+/// contains `selected`: pinned to the head while the selection is in
+/// the first window, then trailing it, and flush with the tail at the
+/// end (wrap-around included — selection 0 after wrapping from the
+/// last row returns to the head window).
+fn palette_window(selected: usize, len: usize, window: usize) -> (usize, usize) {
+    if len == 0 || window == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(len - 1);
+    let start = selected
+        .saturating_sub(window - 1)
+        .min(len.saturating_sub(window));
+    (start, (start + window).min(len))
+}
+
 fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
     let input = text_input("Type a command…", &state.palette_input)
         .id(iced::widget::Id::new(PALETTE_INPUT_ID))
@@ -1524,11 +1705,12 @@ fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
         .padding([10, 12]);
 
     let commands = state.palette_filtered();
-    let items: Vec<Element<'static, Message>> = commands
+    let (start, end) = state.palette_window(commands.len(), PALETTE_WINDOW);
+    let items: Vec<Element<'static, Message>> = commands[start..end]
         .iter()
         .enumerate()
-        .take(9)
-        .map(|(i, command)| {
+        .map(|(offset, command)| {
+            let i = start + offset;
             let selected = i == state.palette_selected;
             container(text(command.label.clone()).size(13).color(if selected {
                 t.ink
@@ -1598,64 +1780,92 @@ fn palette_overlay(state: &App, t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-fn header(state: &App, t: Tokens) -> Element<'_, Message> {
-    let logo = container(text("1").size(13).font(Font {
+/// The single always-on chrome strip. It merges the old header and
+/// status bar at the top — the calmest place for it, since the window
+/// title and the macOS traffic-light row already live up there, and a
+/// bottom strip would fight the reader's scroll end and steal the
+/// inbox's tail rows. Left: logo + title. Center/right: the unread
+/// summary and per-source health (or the error, in danger). Far right:
+/// a quiet ⌘K button so the palette is discoverable without holding
+/// any other chrome on screen. Everything else lives behind Cmd+K.
+fn top_strip(state: &App, t: Tokens) -> Element<'_, Message> {
+    let logo = container(text("1").size(12).font(Font {
         weight: iced::font::Weight::Bold,
         ..Font::DEFAULT
     }))
-    .width(Length::Fixed(26.0))
-    .height(Length::Fixed(26.0))
-    .center(Length::Fixed(26.0))
+    .width(Length::Fixed(22.0))
+    .height(Length::Fixed(22.0))
+    .center(Length::Fixed(22.0))
     .style(move |_theme: &Theme| container::Style {
         background: Some(iced::Background::Color(t.ink)),
         border: iced::Border {
-            radius: 8.0.into(),
+            radius: 6.0.into(),
             ..Default::default()
         },
         ..Default::default()
     });
 
-    let titles = column![
-        text("One Place").size(15).font(Font {
-            weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
-        }),
-        text("Everything that needs you, in one window").size(12),
-    ]
-    .spacing(0);
+    let title = text("One Place").size(13).font(Font {
+        weight: iced::font::Weight::Bold,
+        ..Font::DEFAULT
+    });
 
-    let theme_label = if state.dark {
-        "☀ Light (t)"
+    // Counts + health, or the error — the strip never drops the
+    // error string, it just replaces the summary when one is set.
+    let mentions = state.counts.per_kind.get("mention").copied().unwrap_or(0);
+    let reviews = state.counts.per_kind.get("review").copied().unwrap_or(0);
+    let summary = if let Some(error) = &state.error {
+        format!("⚠ {error}")
     } else {
-        "☾ Dark (t)"
+        format!(
+            "{} unread · {} mentions · {} review requested",
+            state.counts.unread, mentions, reviews
+        )
     };
-    let motion_label = if state.reduced_motion {
-        "Motion: off"
+    let summary_color = if state.error.is_some() {
+        t.danger
     } else {
-        "Motion: on"
+        t.dim
     };
 
-    let bar = row![
+    let mut bar = row![
         logo,
-        titles,
+        title,
         space::horizontal(),
-        button(text("⌕ Search (/)").size(12)).on_press(Message::ToggleSearch),
-        button(text("⌘K Commands").size(12)).on_press(Message::TogglePalette),
-        button(text("⟳ Refresh (r)").size(12)).on_press(Message::Refresh),
-        button(text(motion_label).size(12))
-            .on_press(Message::ToggleReducedMotion)
-            .padding([6, 10]),
-        button(text(theme_label).size(12))
-            .on_press(Message::ToggleTheme)
-            .padding([6, 10]),
+        text(summary).size(12).color(summary_color),
     ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .padding(Padding {
-        top: 12.0,
-        right: 18.0,
-        bottom: 12.0,
-        left: 18.0,
+    .spacing(10);
+
+    // Per-source health stays inline unless an error is showing —
+    // the error wins the strip.
+    if state.error.is_none() {
+        for (instance, _plugin, health) in &state.health {
+            let (glyph, color, suffix) = match health {
+                SyncState::Healthy => ("●".to_owned(), t.ok, "connected"),
+                SyncState::Syncing => ("◑".to_owned(), t.warn, "syncing"),
+                SyncState::Backoff => ("◒".to_owned(), t.warn, "retrying"),
+                SyncState::NeedsAuth => ("○".to_owned(), t.accent, "needs login"),
+                SyncState::Disabled => ("○".to_owned(), t.faint, "off"),
+            };
+            bar = bar.push(
+                text(format!("{glyph} {instance} {suffix}"))
+                    .size(12)
+                    .color(color),
+            );
+        }
+    }
+
+    bar = bar.push(
+        button(text("⌘K").size(12).color(t.faint))
+            .on_press(Message::TogglePalette)
+            .padding([3, 8]),
+    );
+
+    let bar = bar.spacing(14).align_y(Alignment::Center).padding(Padding {
+        top: 6.0,
+        right: 14.0,
+        bottom: 6.0,
+        left: 14.0,
     });
 
     container(bar)
@@ -1672,28 +1882,54 @@ fn header(state: &App, t: Tokens) -> Element<'_, Message> {
         .into()
 }
 
+/// The inbox (or Settings) at full width, with the rail drawer
+/// stacked over the left edge when open. The drawer is a visual
+/// overlay — it never consumes layout width, so the inbox keeps the
+/// whole window; a click on the dimmed strip to its right (or Esc /
+/// Cmd+B) dismisses it.
 fn main_row(state: &App, t: Tokens) -> Element<'_, Message> {
-    let progress = state
-        .detail_slide
-        .interpolate(0.0f32, 1.0f32, Instant::now());
-    let detail_width = if state.reduced_motion {
-        if state.detail_open {
-            DETAIL_WIDTH
-        } else {
-            0.0
-        }
+    let base: Element<'_, Message> = if state.settings_open {
+        settings_pane(state, t)
     } else {
-        DETAIL_WIDTH * progress
+        inbox_pane(state, t)
     };
 
-    let mut panes: Vec<Element<'_, Message>> = vec![rail(state, t), inbox_pane(state, t)];
-
-    if detail_width > 0.5 {
-        panes.push(detail_pane(state, t, detail_width));
+    if !state.sidebar_open {
+        return base;
     }
 
-    row(panes)
-        .spacing(0)
+    stack![base, rail_drawer(state, t)].into()
+}
+
+/// The rail as a left-edge drawer: a fixed-width card layered over
+/// the base pane, with a transparent click-catcher strip beside it so
+/// clicking outside the drawer closes it.
+fn rail_drawer(state: &App, t: Tokens) -> Element<'_, Message> {
+    let drawer = container(rail(state, t))
+        .width(Length::Fixed(DRAWER_WIDTH))
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(t.rail)),
+            border: iced::Border {
+                color: t.line,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let dismiss = button(space::horizontal())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_theme: &Theme, _status| button::Style {
+            background: None,
+            border: iced::Border::default(),
+            ..Default::default()
+        })
+        .on_press(Message::ToggleSidebar);
+
+    row![drawer, dismiss]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -1806,7 +2042,13 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
             t,
         ),
     ];
-    // Soft number shortcuts for the first instances.
+    // Soft number shortcuts for the first instances. Disabled sources
+    // vanish from navigation (their history stays, per core filtering);
+    // they remain re-enableable from Settings and the palette.
+    let sources: Vec<_> = sources
+        .into_iter()
+        .filter(|(name, _, _)| state.config.sources.get(name).is_some_and(|s| s.enabled))
+        .collect();
     for (i, (instance, unread, health)) in sources.iter().enumerate() {
         if i < 8 {
             let _ = i;
@@ -1921,10 +2163,10 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
             bottom: 14.0,
             left: 10.0,
         })
-        .width(Length::Fixed(RAIL_WIDTH));
+        .width(Length::Fixed(DRAWER_WIDTH));
 
     container(content)
-        .width(Length::Fixed(RAIL_WIDTH))
+        .width(Length::Fixed(DRAWER_WIDTH))
         .height(Length::Fill)
         .style(move |_theme: &Theme| container::Style {
             background: Some(iced::Background::Color(t.rail)),
@@ -2037,7 +2279,7 @@ fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
             }),
             text(
                 "↑↓ navigate · Enter open · u unread-only · d dismiss · \
-                 / search · 1–9 sources · r refresh · t theme",
+                 / search · ⌘B sidebar · ⌘K commands · 1–9 sources",
             )
             .size(12)
             .color(t.faint),
@@ -2244,16 +2486,67 @@ fn inbox_row(index: usize, item: &ItemRow, selected: bool, t: Tokens) -> Element
     with_rule.into()
 }
 
-fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
+/// The reader: a full-window takeover replacing the inbox row. The
+/// whole thread scrolls inside it (the f837887 fix, kept), with a
+/// slim back bar across the top — also reachable via Esc or Cmd+K's
+/// "Close reader". Opens and closes instantly in both motion modes.
+fn reader_view(state: &App, t: Tokens) -> Element<'_, Message> {
     let thread = state
         .detail
         .clone()
         .or_else(|| state.selected_row().map(|row| vec![row.clone()]))
         .unwrap_or_default();
 
+    let back_bar = row![
+        button(text("‹ Back").size(12).color(t.dim))
+            .on_press(Message::ToggleDetail)
+            .padding([4, 8])
+            .style(move |_theme: &Theme, _status| button::Style {
+                background: None,
+                border: iced::Border {
+                    color: t.line,
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                text_color: t.dim,
+                ..Default::default()
+            }),
+        text("Esc back · ⌘K commands").size(11.5).color(t.faint),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
     if thread.is_empty() {
-        return container(space::horizontal().width(Length::Fixed(width)))
-            .width(Length::Fixed(width))
+        let empty = column![
+            back_bar,
+            container(
+                text("Nothing to read — pick an item from the inbox.")
+                    .size(13)
+                    .color(t.faint),
+            )
+            .center_x(Length::Fill)
+            .padding(Padding {
+                top: 32.0,
+                ..Default::default()
+            }),
+        ]
+        .spacing(10)
+        .padding(Padding {
+            top: 12.0,
+            right: 16.0,
+            bottom: 16.0,
+            left: 16.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        return container(empty)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(t.panel)),
+                ..Default::default()
+            })
             .into();
     }
 
@@ -2421,6 +2714,10 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
     };
     rows.push(text(thread_note).size(12.5).color(t.faint).into());
 
+    // Back affordance pinned above the scroll region so it stays
+    // visible on long threads; the thread itself scrolls below it.
+    rows.insert(0, back_bar.into());
+
     let content = column(rows)
         .spacing(10)
         .padding(Padding {
@@ -2429,64 +2726,15 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
             bottom: 16.0,
             left: 16.0,
         })
-        .width(Length::Fixed(width));
+        .width(Length::Fill);
 
-    container(content)
-        .width(Length::Fixed(width))
+    // The whole thread scrolls in the takeover — a long Slack/Outlook
+    // thread must never be clipped at the window edge.
+    container(scrollable(content).height(Length::Fill))
+        .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_theme: &Theme| container::Style {
-            background: Some(iced::Background::Color(t.rail)),
-            border: iced::Border {
-                color: t.line,
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn status_bar(state: &App, t: Tokens) -> Element<'_, Message> {
-    let mentions = state.counts.per_kind.get("mention").copied().unwrap_or(0);
-    let reviews = state.counts.per_kind.get("review").copied().unwrap_or(0);
-
-    let summary = if let Some(error) = &state.error {
-        format!("⚠ {error}")
-    } else {
-        format!(
-            "{} unread · {} mentions · {} review requested",
-            state.counts.unread, mentions, reviews
-        )
-    };
-
-    let mut bar = row![text(summary).size(12), space::horizontal()].spacing(18);
-
-    for (instance, _plugin, health) in &state.health {
-        let (glyph, color, suffix) = match health {
-            SyncState::Healthy => ("●".to_owned(), t.ok, "connected"),
-            SyncState::Syncing => ("◑".to_owned(), t.warn, "syncing"),
-            SyncState::Backoff => ("◒".to_owned(), t.warn, "retrying"),
-            SyncState::NeedsAuth => ("○".to_owned(), t.accent, "needs login"),
-            SyncState::Disabled => ("○".to_owned(), t.faint, "off"),
-        };
-        bar = bar.push(
-            text(format!("{glyph} {instance} {suffix}"))
-                .size(12)
-                .color(color),
-        );
-    }
-
-    let bar = bar.spacing(18).align_y(Alignment::Center).padding(Padding {
-        top: 9.0,
-        right: 18.0,
-        bottom: 9.0,
-        left: 18.0,
-    });
-
-    container(bar)
-        .width(Length::Fill)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(iced::Background::Color(t.rail)),
+            background: Some(iced::Background::Color(t.panel)),
             border: iced::Border {
                 color: t.line,
                 width: 1.0,
@@ -2587,9 +2835,393 @@ fn humanize_age(when: &chrono::DateTime<chrono::Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{keyset_of, parse_options_fields};
+    use super::{keyset_of, parse_options_fields, App};
+    use crate::{AppService, Store, Supervisor};
     use one_place_core::store::ItemRow;
     use one_place_sdk::EventKind;
+    use std::sync::Arc;
+
+    // palette_commands only reads plain fields, but App owns a real
+    // AppService + Supervisor, so build it over a hermetic temp-dir
+    // database — never `Store::open(None)`, which would hit (and
+    // migrate) the developer's live user DB. The TempDir handle is
+    // leaked on purpose: the store's SQLite file must outlive the App
+    // for as long as the test runs, and these short-lived tests exit
+    // right after, so the OS reclaims the temp dir.
+    fn bare_app() -> App {
+        use one_place_core::config::{Config, SourceConfig};
+        use std::collections::BTreeMap;
+        let mut sources: BTreeMap<String, SourceConfig> = BTreeMap::new();
+        sources.insert(
+            "slack-acme".into(),
+            SourceConfig {
+                plugin: "slack".into(),
+                enabled: true,
+                options: Default::default(),
+            },
+        );
+        sources.insert(
+            "demo".into(),
+            SourceConfig {
+                plugin: "mock".into(),
+                enabled: false,
+                options: Default::default(),
+            },
+        );
+        let dir = Box::leak(Box::new(tempfile::TempDir::new().expect("temp dir")));
+        let store = std::sync::Arc::new(
+            Store::open(Some(&dir.path().join("t.sqlite3"))).expect("open temp store"),
+        );
+        let (service, ingestor) = AppService::with_ingestor(Arc::clone(&store));
+        let service = Arc::new(service);
+        App {
+            app: Arc::clone(&service),
+            supervisor: Arc::new(Supervisor::new(
+                Arc::clone(&store),
+                Arc::clone(&service),
+                Arc::new(ingestor),
+            )),
+            config: Config {
+                sources,
+                ..Default::default()
+            },
+            rows: Vec::new(),
+            counts: Default::default(),
+            health: Vec::new(),
+            conversations: Vec::new(),
+            detail: None,
+            next_before: None,
+            exhausted: false,
+            searching: false,
+            search_input: String::new(),
+            search_count: 0,
+            source: None,
+            conversation: None,
+            kind_filter: None,
+            unread_only: false,
+            selected: 0,
+            detail_open: false,
+            detail_md: Vec::new(),
+            detail_mds: Vec::new(),
+            dark: false,
+            reduced_motion: false,
+            sidebar_open: true,
+            palette_open: false,
+            palette_input: String::new(),
+            palette_selected: 0,
+            settings_open: false,
+            settings_form: Default::default(),
+            pending_auth: None,
+            error: None,
+        }
+    }
+
+    fn labels(app: &App) -> Vec<String> {
+        app.palette_commands()
+            .into_iter()
+            .map(|c| c.label)
+            .collect()
+    }
+
+    #[test]
+    fn palette_covers_shell_and_reader_toggles() {
+        let mut app = bare_app();
+        let ls = labels(&app);
+        for expected in [
+            "Hide sidebar",
+            "Open reader",
+            "Show unread only",
+            "Dismiss selected",
+            "Open selected in source",
+            "Add a source…",
+            "Go to slack-acme",
+            "Disable slack-acme",
+        ] {
+            assert!(
+                ls.iter().any(|l| l == expected),
+                "missing {expected:?} in {ls:?}"
+            );
+        }
+        app.sidebar_open = false;
+        app.detail_open = true;
+        app.unread_only = true;
+        let ls = labels(&app);
+        for expected in ["Show sidebar", "Close reader", "Show read and unread"] {
+            assert!(
+                ls.iter().any(|l| l == expected),
+                "missing {expected:?} in {ls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_hides_disabled_sources_from_navigation() {
+        let app = bare_app();
+        let cmds = app.palette_commands();
+        assert!(
+            !cmds.iter().any(|c| c.label == "Go to demo"),
+            "disabled source must not be navigable: {:?}",
+            cmds.iter().map(|c| &c.label).collect::<Vec<_>>()
+        );
+        assert!(
+            cmds.iter().any(|c| c.label == "Enable demo"
+                && matches!(c.action, super::CommandAction::ToggleSourceEnabled(ref i) if i == "demo")),
+            "disabled source needs an Enable command"
+        );
+    }
+
+    #[test]
+    fn add_source_command_opens_settings_instead_of_toggling() {
+        let app = bare_app();
+        let add = app
+            .palette_commands()
+            .into_iter()
+            .find(|c| c.label == "Add a source…")
+            .expect("add-source command exists");
+        assert!(
+            matches!(add.action, super::CommandAction::OpenSettingsAddSource),
+            "must ensure-open, not toggle: {:?}",
+            add.action
+        );
+        assert!(matches!(
+            add.action.clone().into_message(),
+            super::Message::OpenSettingsAddSource
+        ));
+
+        // From either starting state it ends with Settings open.
+        let mut from_closed = bare_app();
+        let _ = super::update(&mut from_closed, super::Message::OpenSettingsAddSource);
+        assert!(from_closed.settings_open);
+        let mut from_open = bare_app();
+        from_open.settings_open = true;
+        let _ = super::update(&mut from_open, super::Message::OpenSettingsAddSource);
+        assert!(from_open.settings_open, "must not toggle-close");
+    }
+
+    #[test]
+    fn disabling_active_source_clears_selection() {
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.selected = 3;
+        app.toggle_source_enabled("slack-acme");
+        assert!(
+            !app.config.sources["slack-acme"].enabled,
+            "flag flipped off"
+        );
+        assert_eq!(app.source, None, "active source cleared on disable");
+        assert_eq!(app.selected, 0);
+
+        // Disabling a different source leaves the selection alone, and
+        // re-enabling the active source keeps it selected.
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.toggle_source_enabled("demo"); // demo starts disabled -> enable
+        assert!(app.config.sources["demo"].enabled);
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+    }
+
+    #[test]
+    fn enabled_filter_is_explicit_and_empty_means_nothing() {
+        let app = bare_app();
+        // slack-acme on, demo off in the bare fixture.
+        assert_eq!(
+            app.enabled_instance_filter(),
+            Some(vec!["slack-acme".to_owned()])
+        );
+        let all_off = {
+            let mut app = bare_app();
+            app.config
+                .sources
+                .values_mut()
+                .for_each(|s| s.enabled = false);
+            app
+        };
+        assert_eq!(
+            all_off.enabled_instance_filter(),
+            Some(vec![]),
+            "all disabled must pass an explicit empty allowlist"
+        );
+        // The query the reload path actually runs carries it.
+        assert_eq!(all_off.page_query().enabled_instances, Some(vec![]));
+    }
+
+    #[test]
+    fn unified_reload_hides_disabled_and_all_disabled_shows_nothing() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        let mut app = bare_app();
+        let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+        let item = |instance: &str, native: &str, title: &str| {
+            let mut item = Item::new(ItemKey::new(instance, native), EventKind::Message);
+            item.title = title.to_owned();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            item
+        };
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "slack-acme",
+                    Some(new_snapshot_id()),
+                    vec![item("slack-acme", "1", "on item")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "demo",
+                    Some(new_snapshot_id()),
+                    vec![item("demo", "2", "off item")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        // Unified view: only the enabled source's row and counts show.
+        app.reload();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].instance, "slack-acme");
+        assert_eq!(app.counts.total, 1);
+        assert_eq!(app.counts.per_instance.get("demo"), None);
+
+        // Search goes through the same SQL filter (picks up "off item"
+        // only via the disabled instance, so it must come back empty).
+        app.searching = true;
+        app.search_input = "item".into();
+        app.reload();
+        assert_eq!(app.rows.len(), 1, "search hides disabled hits too");
+        app.searching = false;
+        app.search_input.clear();
+
+        // Disable everything: the unified inbox is empty, not flooded.
+        app.config
+            .sources
+            .values_mut()
+            .for_each(|s| s.enabled = false);
+        app.reload();
+        assert!(app.rows.is_empty(), "all-disabled shows nothing");
+        assert_eq!(app.counts.total, 0);
+    }
+
+    #[test]
+    fn unified_reload_hides_disabled_source_conversations() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        let mut app = bare_app();
+        let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+        let item = |instance: &str, native: &str, conv: &str, label: &str| {
+            let mut item = Item::new(ItemKey::new(instance, native), EventKind::Message);
+            item.title = "t".into();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.conversation_id = Some(conv.into());
+            item.context_label = Some(label.into());
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            item
+        };
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "slack-acme",
+                    Some(new_snapshot_id()),
+                    vec![item("slack-acme", "1", "C-on", "#on")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "demo",
+                    Some(new_snapshot_id()),
+                    vec![item("demo", "2", "C-off", "#off")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        // Unified view (source = None): the disabled source's channel
+        // must not appear in the rail roll-up — selecting it used to
+        // open an empty inbox (page_query restricts to enabled).
+        app.reload();
+        let ids: Vec<&str> = app
+            .conversations
+            .iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["C-on"], "disabled channel leaked: {ids:?}");
+
+        // Every source disabled: the rail is empty, not flooded.
+        app.config
+            .sources
+            .values_mut()
+            .for_each(|s| s.enabled = false);
+        app.reload();
+        assert!(app.conversations.is_empty(), "all-disabled rail is empty");
+    }
+
+    #[test]
+    fn opening_search_clears_conversation_filter() {
+        let mut app = bare_app();
+        app.conversation = Some("C1".into());
+        app.selected = 3;
+        app.exhausted = true;
+
+        let _ = super::update(&mut app, super::Message::ToggleSearch);
+        assert!(app.searching, "search opened");
+        assert_eq!(
+            app.conversation, None,
+            "opening search clears the conversation filter (search ignores it)"
+        );
+        assert_eq!(app.selected, 0, "selection reset");
+        assert_eq!(
+            app.page_query().conversation_id,
+            None,
+            "page query no longer carries the stale filter"
+        );
+
+        // Exiting search need not restore the filter.
+        let _ = super::update(&mut app, super::Message::ToggleSearch);
+        assert!(!app.searching);
+        assert_eq!(app.conversation, None);
+    }
+
+    #[test]
+    fn palette_window_follows_selection() {
+        use super::palette_window;
+        // Head pinned while selection is inside the first window.
+        assert_eq!(palette_window(0, 20, 9), (0, 9));
+        assert_eq!(palette_window(8, 20, 9), (0, 9));
+        // Trails the selection past the head window...
+        assert_eq!(palette_window(9, 20, 9), (1, 10));
+        assert_eq!(palette_window(15, 20, 9), (7, 16));
+        // ...flush with the tail at the end...
+        assert_eq!(palette_window(19, 20, 9), (11, 20));
+        // ...and wrap-around back to 0 returns to the head window.
+        assert_eq!(palette_window(0, 20, 9), (0, 9));
+        // Short lists render whole; empty lists render nothing.
+        assert_eq!(palette_window(2, 3, 9), (0, 3));
+        assert_eq!(palette_window(0, 0, 9), (0, 0));
+
+        // And through the App method the overlay actually uses.
+        let mut app = bare_app();
+        app.palette_selected = 12;
+        let (start, end) = app.palette_window(20, 9);
+        assert!(start <= 12 && 12 < end, "selection {start}..{end} holds 12");
+    }
 
     #[test]
     fn options_fields_parse_types_and_skip_empties() {
@@ -2715,5 +3347,103 @@ mod tests {
         assert!(parse_options_fields("nope").is_err());
         assert!(parse_options_fields("=x").is_err());
         assert!(parse_options_fields("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reader_open_and_close_are_instant_and_scrollable_in_takeover() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        // Either motion mode opens/closes the reader instantly: the
+        // slide animation is gone, so `reduced_motion` no longer
+        // gates anything.
+        for reduced in [false, true] {
+            let mut app = bare_app();
+            app.reduced_motion = reduced;
+            let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+            let mut item = Item::new(ItemKey::new("slack-acme", "1"), EventKind::Message);
+            item.title = "hello".into();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            ingestor
+                .handle(PluginOutput::Batch(
+                    SyncBatch::new(
+                        "slack-acme",
+                        Some(new_snapshot_id()),
+                        vec![item],
+                        vec![],
+                        None,
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            app.reload();
+            app.set_detail(true);
+            assert!(app.detail_open, "reader opens (reduced={reduced})");
+            assert!(
+                app.detail.is_some(),
+                "thread card loads for the takeover (reduced={reduced})"
+            );
+            app.set_detail(false);
+            assert!(!app.detail_open && app.detail.is_none());
+        }
+    }
+
+    #[test]
+    fn reader_esc_and_palette_close() {
+        use iced::keyboard::key::{Key, Named};
+
+        let mut app = bare_app();
+        app.detail_open = true;
+        // Esc closes the reader (back affordance parity).
+        let _ = super::update(
+            &mut app,
+            super::Message::Key {
+                key: Key::Named(Named::Escape),
+                command: false,
+            },
+        );
+        assert!(!app.detail_open, "Esc closes the reader");
+
+        // Cmd+K must offer "Close reader" and executing it closes.
+        let mut app = bare_app();
+        app.detail_open = true;
+        let cmd = app
+            .palette_commands()
+            .into_iter()
+            .find(|c| c.label == "Close reader")
+            .expect("Close reader command");
+        let _ = super::update(&mut app, cmd.action.into_message());
+        assert!(!app.detail_open, "palette Close reader closes it");
+    }
+
+    #[test]
+    fn rail_drawer_toggle_via_cmd_b_and_palette() {
+        use iced::keyboard::key::Key;
+
+        let mut app = bare_app();
+        assert!(app.sidebar_open, "drawer starts open (first run)");
+        let _ = super::update(
+            &mut app,
+            super::Message::Key {
+                key: Key::Character("b".into()),
+                command: true,
+            },
+        );
+        assert!(!app.sidebar_open, "Cmd+B hides the drawer");
+        // Palette label follows state.
+        let ls = labels(&app);
+        assert!(ls.iter().any(|l| l == "Show sidebar"), "{ls:?}");
+
+        // Cmd+K 'Hide sidebar' when open.
+        let mut app = bare_app();
+        let cmd = app
+            .palette_commands()
+            .into_iter()
+            .find(|c| c.label == "Hide sidebar")
+            .expect("Hide sidebar command");
+        let _ = super::update(&mut app, cmd.action.into_message());
+        assert!(!app.sidebar_open);
     }
 }
