@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use one_place_sdk::cursor::Cursor;
-use one_place_sdk::item::{EventKind, Item, ItemKey};
+use one_place_sdk::item::{Attachment, EventKind, Item, ItemKey};
 use one_place_sdk::{SyncState, MAX_BATCH_ITEMS};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_conversations.sql")),
+    (3, include_str!("../migrations/0003_item_mail_fields.sql")),
 ];
 
 const SERVICE_SUBDIR: &str = "one-place";
@@ -65,6 +66,12 @@ pub struct ItemRow {
     pub read_below_version: i64,
     /// `Some` moment when the user dismissed it.
     pub dismissed_at: Option<DateTime<Utc>>,
+    /// Provider folder label for mail items; `None` for everything else.
+    pub folder: Option<String>,
+    /// Recipient display strings (to then cc).
+    pub recipients: Vec<String>,
+    /// Attachment metadata (never the content bytes).
+    pub attachments: Vec<Attachment>,
 }
 
 impl ItemRow {
@@ -90,6 +97,9 @@ impl From<&ItemRow> for Item {
             occurred_at: row.occurred_at,
             source_unread: row.source_unread,
             attention: row.attention,
+            folder: row.folder.clone(),
+            recipients: row.recipients.clone(),
+            attachments: row.attachments.clone(),
         }
     }
 }
@@ -129,7 +139,7 @@ pub struct ItemDiff {
     pub existed: bool,
     /// All content columns equal (kind, actor, title, body, url, thread
     /// grouping, conversation grouping, occurred_at, source_unread,
-    /// attention).
+    /// attention, folder, recipients, attachments).
     pub content_changed: bool,
     pub prior_version: i64,
     /// The provider previously reported this item unread and now reports
@@ -255,7 +265,8 @@ pub fn from_rfc3339(s: &str) -> Result<DateTime<Utc>> {
 const ITEM_SELECT: &str =
     "i.instance, i.native_id, i.kind, i.actor, i.title_md, i.body_md, i.url, \
      i.thread_id, i.thread_order, i.conversation_id, i.context_label, \
-     i.version, i.source_unread, i.attention, i.occurred_at, i.first_seen_at";
+     i.version, i.source_unread, i.attention, i.occurred_at, i.first_seen_at, \
+     i.folder, i.recipients_json, i.attachments_json";
 
 const TRIAGE_SELECT: &str = "t.read_below_version, t.dismissed_at";
 
@@ -277,6 +288,20 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     let kind_raw: String = row.get("kind")?;
     let kind = serde_json::from_value::<EventKind>(serde_json::Value::String(kind_raw.clone()))
         .map_err(|_| sql_err(Error::BadValue(format!("unknown kind {kind_raw:?}"))))?;
+    // Corrupt JSON in the mail columns is a stored-value failure, exactly
+    // like an unknown kind or a bad timestamp — never silently empty.
+    let recipients_raw: String = row.get("recipients_json")?;
+    let recipients: Vec<String> = serde_json::from_str(&recipients_raw).map_err(|e| {
+        sql_err(Error::BadValue(format!(
+            "bad recipients_json {recipients_raw:?}: {e}"
+        )))
+    })?;
+    let attachments_raw: String = row.get("attachments_json")?;
+    let attachments: Vec<Attachment> = serde_json::from_str(&attachments_raw).map_err(|e| {
+        sql_err(Error::BadValue(format!(
+            "bad attachments_json {attachments_raw:?}: {e}"
+        )))
+    })?;
     Ok(ItemRow {
         instance: row.get("instance")?,
         native_id: row.get("native_id")?,
@@ -296,6 +321,9 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         first_seen_at: from_rfc3339(&row.get::<_, String>("first_seen_at")?).map_err(sql_err)?,
         read_below_version: 0,
         dismissed_at: None,
+        folder: row.get("folder")?,
+        recipients,
+        attachments,
     })
 }
 
@@ -357,7 +385,10 @@ pub fn diff_item(tx: &Transaction, item: &Item) -> Result<ItemDiff> {
         || prev.context_label != item.context_label
         || prev.occurred_at != norm_ts(item.occurred_at)
         || prev.source_unread != item.source_unread
-        || prev.attention != item.attention;
+        || prev.attention != item.attention
+        || prev.folder != item.folder
+        || prev.recipients != item.recipients
+        || prev.attachments != item.attachments;
 
     Ok(ItemDiff {
         key: item.key.clone(),
@@ -383,10 +414,12 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
         "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md, url,
                             thread_id, thread_order, conversation_id, context_label,
                             version, source_unread, attention,
-                            occurred_at, first_seen_at)
+                            occurred_at, first_seen_at, folder, recipients_json,
+                            attachments_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                  COALESCE((SELECT first_seen_at FROM items
-                            WHERE instance = ?1 AND native_id = ?2), ?16))
+                            WHERE instance = ?1 AND native_id = ?2), ?16),
+                 ?17, ?18, ?19)
          ON CONFLICT (instance, native_id) DO UPDATE SET
            kind = excluded.kind,
            actor = excluded.actor,
@@ -400,7 +433,10 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
            version = excluded.version,
            source_unread = excluded.source_unread,
            attention = excluded.attention,
-           occurred_at = excluded.occurred_at",
+           occurred_at = excluded.occurred_at,
+           folder = excluded.folder,
+           recipients_json = excluded.recipients_json,
+           attachments_json = excluded.attachments_json",
         rusqlite::params![
             item.key.instance,
             item.key.native_id,
@@ -418,6 +454,9 @@ pub fn write_item(tx: &Transaction, item: &Item, version: i64) -> Result<()> {
             item.attention,
             to_rfc3339(occurred_at),
             now_rfc3339(),
+            item.folder,
+            serde_json::to_string(&item.recipients)?,
+            serde_json::to_string(&item.attachments)?,
         ],
     )?;
     Ok(())
@@ -660,6 +699,8 @@ pub struct PageQuery {
     /// disabled source's history stays reachable by name.
     pub enabled_instances: Option<Vec<String>>,
     pub kind: Option<EventKind>,
+    /// Only items in this provider folder (mail folder navigation).
+    pub folder: Option<String>,
     /// Only items in this conversation (`conversation_id = ?`). `None`
     /// (the default) does not filter by conversation.
     pub conversation_id: Option<String>,
@@ -682,6 +723,11 @@ pub struct Counts {
     pub per_instance: BTreeMap<String, u64>,
     /// Unread per kind, for the kind filter chips.
     pub per_kind: BTreeMap<String, u64>,
+    /// Unread per (instance, folder label) for the folder chips, keyed
+    /// `"<instance>\0<folder>"` so two instances both reporting an
+    /// `inbox` never merge into one chip. Items without a folder are
+    /// not counted here.
+    pub per_folder: BTreeMap<String, u64>,
 }
 
 /// Append the instance allowlist clause shared by `page`, `counts` and
@@ -755,6 +801,10 @@ impl Store {
                     &query.enabled_instances,
                 );
             }
+            if let Some(folder) = &query.folder {
+                sql.push_str(" AND i.folder = ?");
+                params.push(Box::new(folder.clone()));
+            }
             if let Some(conversation_id) = &query.conversation_id {
                 sql.push_str(" AND i.conversation_id = ?");
                 params.push(Box::new(conversation_id.clone()));
@@ -786,7 +836,7 @@ impl Store {
     /// `Some(list)` = those instances only.
     pub fn counts(&self, instance: Option<&str>, enabled: &Option<Vec<String>>) -> Result<Counts> {
         self.with_read(|conn| {
-            let mut sql = "SELECT i.instance, i.kind,
+            let mut sql = "SELECT i.instance, i.kind, i.folder,
                         COUNT(*) AS total,
                         SUM(i.version > COALESCE(t.read_below_version, 0)) AS unread,
                         COALESCE(SUM(i.attention), 0) AS attention
@@ -804,19 +854,25 @@ impl Store {
             if instance.is_none() {
                 push_instance_filter(&mut sql, &mut params, "i.instance", enabled);
             }
-            sql.push_str(" GROUP BY i.instance, i.kind");
+            sql.push_str(" GROUP BY i.instance, i.kind, i.folder");
             let mut stmt = conn.prepare(&sql)?;
             let mut counts = Counts::default();
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
-            let rows: Vec<(String, String, i64, i64, i64)> = stmt
+            let rows: Vec<(String, String, Option<String>, i64, i64, i64)> = stmt
                 .query_map(&refs[..], count_row)?
                 .collect::<rusqlite::Result<_>>()?;
-            for (inst, kind, total, unread, attention) in rows {
+            for (inst, kind, folder, total, unread, attention) in rows {
                 counts.total += total as u64;
                 counts.unread += unread as u64;
                 counts.attention += attention as u64;
-                *counts.per_instance.entry(inst).or_insert(0) += unread as u64;
                 *counts.per_kind.entry(kind).or_insert(0) += unread as u64;
+                if let Some(folder) = folder {
+                    *counts
+                        .per_folder
+                        .entry(format!("{inst}\0{folder}"))
+                        .or_insert(0) += unread as u64;
+                }
+                *counts.per_instance.entry(inst).or_insert(0) += unread as u64;
             }
             Ok(counts)
         })
@@ -983,13 +1039,16 @@ impl Store {
     }
 }
 
-fn count_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, i64, i64, i64)> {
+fn count_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, Option<String>, i64, i64, i64)> {
     Ok((
         row.get(0)?,
         row.get(1)?,
         row.get(2)?,
         row.get(3)?,
         row.get(4)?,
+        row.get(5)?,
     ))
 }
 
@@ -1596,6 +1655,230 @@ mod tests {
     }
 
     #[test]
+    fn mail_fields_roundtrip_and_diff_detects_changes() {
+        let (_dir, store) = store();
+        let mut mail = item("work-mail", "m1", "Q4 planning");
+        mail.kind = EventKind::Mail;
+        mail.folder = Some("inbox".into());
+        mail.recipients = vec!["Pat Doe".into(), "boss@acme.io".into()];
+        mail.attachments = vec![Attachment {
+            name: "report.pdf".into(),
+            size_bytes: Some(123_456),
+            content_type: Some("application/pdf".into()),
+        }];
+        write(&store, &mail, 1);
+
+        let row = store.get_item("work-mail", "m1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("inbox"));
+        assert_eq!(row.recipients, mail.recipients);
+        assert_eq!(row.attachments, mail.attachments);
+
+        // Roundtrip through the Item conversion too.
+        let back: Item = (&row).into();
+        assert_eq!(back.folder.as_deref(), Some("inbox"));
+        assert_eq!(back.recipients, mail.recipients);
+        assert_eq!(back.attachments, mail.attachments);
+
+        // Identical mail fields are a no-op diff.
+        let diff = store.with_tx(|tx| diff_item(tx, &mail)).unwrap();
+        assert!(diff.existed);
+        assert!(!diff.content_changed, "identical content is a no-op");
+
+        // An attachment change alone reports content changed.
+        let mut changed = mail.clone();
+        changed.attachments.push(Attachment {
+            name: "budget.xlsx".into(),
+            size_bytes: Some(2048),
+            content_type: Some(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+            ),
+        });
+        let diff = store.with_tx(|tx| diff_item(tx, &changed)).unwrap();
+        assert!(diff.content_changed, "attachment change is a change");
+
+        // Folder and recipient changes count too.
+        let mut moved = mail.clone();
+        moved.folder = Some("sentitems".into());
+        let diff = store.with_tx(|tx| diff_item(tx, &moved)).unwrap();
+        assert!(diff.content_changed, "folder change is a change");
+
+        let mut addressed = mail.clone();
+        addressed.recipients.push("cc@acme.io".into());
+        let diff = store.with_tx(|tx| diff_item(tx, &addressed)).unwrap();
+        assert!(diff.content_changed, "recipient change is a change");
+    }
+
+    #[test]
+    fn mail_items_default_to_no_folder_and_empty_lists() {
+        let (_dir, store) = store();
+        write(&store, &item("gh", "n1", "t"), 1);
+        let row = store.get_item("gh", "n1").unwrap().unwrap();
+        assert_eq!(row.folder, None);
+        assert!(row.recipients.is_empty());
+        assert!(row.attachments.is_empty());
+    }
+
+    #[test]
+    fn page_folder_filter_scopes_mail_items() {
+        let (_dir, store) = store();
+        let base = Utc::now() - chrono::Duration::hours(2);
+        let mut inbox1 = item("work-mail", "i1", "inbox one");
+        inbox1.kind = EventKind::Mail;
+        inbox1.folder = Some("inbox".into());
+        inbox1.occurred_at = base + chrono::Duration::minutes(30);
+        write(&store, &inbox1, 1);
+        let mut inbox2 = item("work-mail", "i2", "inbox two");
+        inbox2.kind = EventKind::Mail;
+        inbox2.folder = Some("inbox".into());
+        inbox2.occurred_at = base + chrono::Duration::minutes(20);
+        write(&store, &inbox2, 1);
+        let mut sent1 = item("work-mail", "s1", "sent one");
+        sent1.kind = EventKind::Mail;
+        sent1.folder = Some("sentitems".into());
+        sent1.occurred_at = base + chrono::Duration::minutes(10);
+        write(&store, &sent1, 1);
+        write(&store, &item("gh", "g1", "not mail"), 1);
+
+        let inbox = store
+            .page(&PageQuery {
+                folder: Some("inbox".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            inbox
+                .iter()
+                .map(|r| r.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["i1", "i2"]
+        );
+
+        let sent = store
+            .page(&PageQuery {
+                folder: Some("sentitems".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].native_id, "s1");
+
+        // A folder with no items pages empty; no filter sees everything.
+        assert!(store
+            .page(&PageQuery {
+                folder: Some("archive".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .page(&PageQuery {
+                    limit: 100,
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn counts_include_per_folder_unread() {
+        let (_dir, store) = store();
+        let mut m1 = item("work-mail", "m1", "a");
+        m1.kind = EventKind::Mail;
+        m1.folder = Some("inbox".into());
+        write(&store, &m1, 1);
+        let mut m2 = item("work-mail", "m2", "b");
+        m2.kind = EventKind::Mail;
+        m2.folder = Some("inbox".into());
+        write(&store, &m2, 1);
+        let mut m3 = item("work-mail", "m3", "c");
+        m3.kind = EventKind::Mail;
+        m3.folder = Some("sentitems".into());
+        write(&store, &m3, 1);
+        // Folderless items never land in per_folder; mail reads drop out.
+        write(&store, &item("gh", "n1", "t"), 1);
+
+        let counts = store.counts(None, &None).unwrap();
+        assert_eq!(counts.per_folder.get("work-mail\0inbox"), Some(&2));
+        assert_eq!(counts.per_folder.get("work-mail\0sentitems"), Some(&1));
+        assert_eq!(counts.per_folder.len(), 2, "folderless items excluded");
+
+        store.mark_read(&ItemKey::new("work-mail", "m1")).unwrap();
+        let counts = store.counts(Some("work-mail"), &None).unwrap();
+        assert_eq!(
+            counts.per_folder.get("work-mail\0inbox"),
+            Some(&1),
+            "read mail drops out"
+        );
+        assert_eq!(counts.per_folder.get("work-mail\0sentitems"), Some(&1));
+    }
+
+    #[test]
+    fn counts_per_folder_never_merge_across_instances() {
+        let (_dir, store) = store();
+        let mut a = item("mail-a", "1", "a");
+        a.kind = EventKind::Mail;
+        a.folder = Some("inbox".into());
+        write(&store, &a, 1);
+        let mut b = item("mail-b", "1", "b");
+        b.kind = EventKind::Mail;
+        b.folder = Some("inbox".into());
+        write(&store, &b, 1);
+        let mut b2 = item("mail-b", "2", "c");
+        b2.kind = EventKind::Mail;
+        b2.folder = Some("inbox".into());
+        write(&store, &b2, 1);
+
+        let counts = store.counts(None, &None).unwrap();
+        assert_eq!(counts.per_folder.get("mail-a\0inbox"), Some(&1));
+        assert_eq!(counts.per_folder.get("mail-b\0inbox"), Some(&2));
+        assert_eq!(
+            counts.per_folder.len(),
+            2,
+            "each instance keeps its own inbox"
+        );
+
+        let counts = store.counts(Some("mail-b"), &None).unwrap();
+        assert_eq!(counts.per_folder.len(), 1);
+        assert_eq!(counts.per_folder.get("mail-b\0inbox"), Some(&2));
+    }
+
+    #[test]
+    fn migration_0003_backfills_pre_existing_mail_to_inbox() {
+        let (_dir, store) = store();
+        let mut legacy = item("work-mail", "old1", "legacy");
+        legacy.kind = EventKind::Mail;
+        // Simulate a pre-0003 row: written without a folder.
+        legacy.folder = None;
+        write(&store, &legacy, 1);
+        let mut slack = item("slack-acme", "s1", "chat");
+        slack.folder = None;
+        write(&store, &slack, 1);
+
+        // The exact backfill statement shipped in migration 0003, applied
+        // the way run_migrations would (as part of that script).
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "UPDATE items SET folder = 'inbox' WHERE kind = 'mail' AND folder IS NULL",
+                    [],
+                )
+                .map_err(Error::Sqlite)
+            })
+            .expect("backfill");
+
+        let row = store.get_item("work-mail", "old1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("inbox"));
+        let row = store.get_item("slack-acme", "s1").unwrap().unwrap();
+        assert_eq!(row.folder, None, "non-mail rows stay folderless");
+    }
+
+    #[test]
     fn counts_aggregate_per_instance_and_kind() {
         let (_dir, store) = store();
         write(&store, &item("gh", "1", "t"), 1);
@@ -1678,6 +1961,7 @@ mod tests {
         assert!(none.is_empty(), "all-disabled search is empty");
     }
 
+    #[test]
     fn migration_0002_applies_on_pre_0002_database() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("legacy.sqlite3");
