@@ -287,6 +287,7 @@ impl App {
         PageQuery {
             instance: self.source.clone(),
             kind: self.kind_filter,
+            conversation_id: None,
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,

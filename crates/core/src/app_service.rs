@@ -16,7 +16,7 @@ use one_place_sdk::SyncState;
 use tokio::sync::broadcast;
 
 use crate::ingestor::{IngestReport, Ingestor};
-use crate::store::{Counts, ItemRow, PageQuery, Result, Store};
+use crate::store::{ConversationSummary, Counts, ItemRow, PageQuery, Result, Store};
 use crate::triage::{Triage, TriageAction};
 
 const EVENT_CAPACITY: usize = 256;
@@ -90,6 +90,13 @@ impl AppService {
         self.inner.store.counts(instance)
     }
 
+    /// Conversation roll-ups, optionally restricted to one source
+    /// instance: latest activity first, unread/attention counts per
+    /// conversation (dismissed items excluded).
+    pub fn conversations(&self, source: Option<&str>) -> Result<Vec<ConversationSummary>> {
+        self.inner.store.conversations(source)
+    }
+
     pub fn thread_for(&self, instance: &str, native_id: &str) -> Result<Vec<ItemRow>> {
         self.inner.store.thread_for(instance, native_id)
     }
@@ -116,6 +123,15 @@ impl AppService {
 
     pub fn mark_read(&self, key: &ItemKey) -> Result<()> {
         self.inner.triage.mark_read(key)?;
+        self.emit(HostEvent::InboxChanged);
+        Ok(())
+    }
+
+    /// Mark a whole thread read atomically (root + replies, one store
+    /// transaction), including a socket-arrived parent whose own
+    /// `thread_id` is NULL.
+    pub fn mark_thread_read(&self, key: &ItemKey) -> Result<()> {
+        self.inner.triage.mark_thread_read(key)?;
         self.emit(HostEvent::InboxChanged);
         Ok(())
     }
@@ -270,6 +286,62 @@ mod tests {
             .unwrap();
         assert_eq!(dismissed, 2);
         assert!(page(&service, Some("slack")).is_empty());
+    }
+
+    #[test]
+    fn conversations_and_mark_thread_read_wrappers() {
+        let (_dir, service, ing) = setup();
+        let mut parent = item("slack", "C1:1000", "q");
+        parent.conversation_id = Some("C1".into());
+        parent.context_label = Some("#eng".into());
+        parent.thread_id = None; // socket-arrived parent
+        let mut reply = item("slack", "C1:1001", "a");
+        reply.conversation_id = Some("C1".into());
+        reply.context_label = Some("#eng".into());
+        reply.thread_id = Some("C1:1000".into());
+        let mut other = item("slack", "C2:1", "b");
+        other.conversation_id = Some("C2".into());
+        other.occurred_at = "2026-12-19T02:00:00.000Z".parse().unwrap();
+        feed(&ing, "slack", vec![parent, reply, other]);
+
+        // conversations(): one summary per conversation, latest first.
+        let summaries = service.conversations(Some("slack")).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].conversation_id, "C2");
+        assert_eq!(summaries[0].label, "C2", "no context_label -> id fallback");
+        assert_eq!(summaries[1].conversation_id, "C1");
+        assert_eq!(summaries[1].label, "#eng");
+        assert_eq!(summaries[1].unread, 2);
+        assert!(service.conversations(Some("nope")).unwrap().is_empty());
+
+        // page() carries the conversation filter through.
+        let c1 = service
+            .page(&PageQuery {
+                conversation_id: Some("C1".into()),
+                limit: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(c1.len(), 2);
+        assert!(c1
+            .iter()
+            .all(|r| r.conversation_id.as_deref() == Some("C1")));
+
+        // mark_thread_read(): the wrapper marks the whole thread (socket
+        // parent included) read and emits InboxChanged.
+        let mut events = service.subscribe();
+        service
+            .mark_thread_read(&ItemKey::new("slack", "C1:1000"))
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(HostEvent::InboxChanged)));
+        let after = service.conversations(Some("slack")).unwrap();
+        let c1_after = after
+            .iter()
+            .find(|c| c.conversation_id == "C1")
+            .expect("C1 summary");
+        assert_eq!(c1_after.unread, 0);
+        // The other conversation is untouched.
+        assert_eq!(service.counts(Some("slack")).unwrap().unread, 1);
     }
 
     #[test]

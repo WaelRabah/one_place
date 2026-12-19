@@ -37,6 +37,12 @@ impl Triage {
         self.store.mark_read(key)
     }
 
+    /// Mark a whole thread read atomically (root + replies, one store
+    /// transaction); see `Store::mark_thread_read`.
+    pub fn mark_thread_read(&self, key: &ItemKey) -> Result<()> {
+        self.store.mark_thread_read(key)
+    }
+
     pub fn mark_unread(&self, key: &ItemKey) -> Result<()> {
         self.store.mark_unread(key)
     }
