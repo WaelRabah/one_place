@@ -25,7 +25,7 @@ use iced::{Alignment, Color, Element, Font, Length, Padding, Subscription, Task,
 
 use one_place_core::app_service::{AppService, HostEvent};
 use one_place_core::config::{Config, SourceConfig};
-use one_place_core::store::{Counts, ItemRow, PageQuery, Store};
+use one_place_core::store::{ConversationSummary, Counts, ItemRow, Keyset, PageQuery, Store};
 use one_place_core::supervisor::Supervisor;
 use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
 
@@ -90,6 +90,8 @@ enum Message {
     Tick,
     Host(HostEvent),
     SelectSource(Option<String>),
+    SelectConversation(Option<String>),
+    LoadMore,
     ToggleKindFilter(EventKind),
     SelectItem(usize),
     MarkAllRead,
@@ -131,6 +133,7 @@ struct Command {
 #[derive(Debug, Clone)]
 enum CommandAction {
     SelectSource(Option<String>),
+    SelectConversation(Option<String>),
     ToggleKindFilter(EventKind),
     Refresh,
     MarkAllRead,
@@ -168,7 +171,19 @@ struct App {
     rows: Vec<ItemRow>,
     counts: Counts,
     health: Vec<(String, String, SyncState)>,
+    /// Conversation roll-ups for the active source (rail "Channels"
+    /// section). Empty for providers that set no conversation identity
+    /// (mock etc.) — the section then simply does not render.
+    conversations: Vec<ConversationSummary>,
     detail: Option<Vec<ItemRow>>,
+    ///
+    /// Keyset cursor for the NEXT inbox page: `Some` only past the
+    /// first page, built from the last loaded row by [`keyset_of`].
+    /// Reset by every [`App::reload`]; `LoadMore` advances it.
+    next_before: Option<Keyset>,
+    /// True once a page came back short (< PAGE_SIZE): the inbox is
+    /// fully loaded and the "Load more" button hides.
+    exhausted: bool,
 
     /// Full-text search mode (FTS5 across title + body).
     searching: bool,
@@ -176,6 +191,9 @@ struct App {
     search_count: u64,
 
     source: Option<String>,
+    /// Active conversation filter (`conversation_id = ?` on the page
+    /// query); `None` = all conversations of the active source.
+    conversation: Option<String>,
     kind_filter: Option<EventKind>,
     unread_only: bool,
     selected: usize,
@@ -184,6 +202,10 @@ struct App {
     detail_slide: Animation<bool>,
     /// Parsed markdown of the detail root, rebuilt with `reload_detail`.
     detail_md: Vec<markdown::Item>,
+    /// Parsed markdown of EVERY detail thread row, aligned by index
+    /// with `detail` (`detail_mds[0]` is the root's parse — kept in
+    /// sync with `detail_md`; replies render from here).
+    detail_mds: Vec<Vec<markdown::Item>>,
 
     dark: bool,
     reduced_motion: bool,
@@ -256,11 +278,15 @@ impl App {
             rows: Vec::new(),
             counts: Counts::default(),
             health: Vec::new(),
+            conversations: Vec::new(),
             detail: None,
+            next_before: None,
+            exhausted: false,
             searching: false,
             search_input: String::new(),
             search_count: 0,
             source: None,
+            conversation: None,
             kind_filter: None,
             unread_only: false,
             selected: 0,
@@ -269,6 +295,7 @@ impl App {
                 .duration(std::time::Duration::from_millis(220))
                 .easing(Easing::EaseOutCubic),
             detail_md: Vec::new(),
+            detail_mds: Vec::new(),
             dark,
             reduced_motion,
             palette_open: false,
@@ -283,11 +310,13 @@ impl App {
         app_ui
     }
 
+    /// The first-page query for the current filters. Load-more pages
+    /// pass `before: self.next_before` instead (see `load_more`).
     fn page_query(&self) -> PageQuery {
         PageQuery {
             instance: self.source.clone(),
             kind: self.kind_filter,
-            conversation_id: None,
+            conversation_id: self.conversation.clone(),
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,
@@ -322,6 +351,10 @@ impl App {
     }
 
     fn reload(&mut self) {
+        // Every reload goes back to the first page: paging resets and
+        // the keyset cursor is recomputed from the fresh page below.
+        self.next_before = None;
+        self.exhausted = false;
         if self.searching && !self.search_input.trim().is_empty() {
             match self.app.search(self.search_input.trim(), 200) {
                 Ok(rows) => {
@@ -334,9 +367,14 @@ impl App {
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
+            // Search results are not keyset-paged; never offer Load more
+            // over them (the view also gates on `!searching`).
+            self.exhausted = true;
         } else {
             match self.app.page(&self.page_query()) {
                 Ok(rows) => {
+                    self.exhausted = (rows.len() as u32) < PAGE_SIZE;
+                    self.next_before = rows.last().map(keyset_of);
                     if self.selected >= rows.len() {
                         self.selected = rows.len().saturating_sub(1);
                     }
@@ -352,14 +390,79 @@ impl App {
         if let Ok(health) = self.app.source_health() {
             self.health = health;
         }
+        // Rail "Channels": roll-ups for the ACTIVE source only (None =
+        // all sources). Providers without conversation identity keep
+        // this empty, so the section never renders for them.
+        self.conversations = self
+            .app
+            .conversations(self.source.as_deref())
+            .unwrap_or_default();
         self.reload_detail();
         self.sync_config_toggle_state();
+    }
+
+    /// Fetch the next keyset page and append it (deduped by
+    /// `(instance, native_id)`) without disturbing the selection or
+    /// the open detail — the user keeps reading where they were.
+    fn load_more(&mut self) {
+        if self.exhausted || self.searching {
+            return;
+        }
+        let Some(last) = self.rows.last().cloned() else {
+            self.exhausted = true;
+            return;
+        };
+        // Advance the cursor from the tail we actually hold; the store
+        // returns rows strictly after it in inbox order.
+        let before = keyset_of(&last);
+        self.next_before = Some(before.clone());
+        let mut query = self.page_query();
+        query.before = Some(before);
+        match self.app.page(&query) {
+            Ok(mut page) => {
+                if (page.len() as u32) < PAGE_SIZE {
+                    self.exhausted = true;
+                }
+                let mut known: std::collections::HashSet<(String, String)> = self
+                    .rows
+                    .iter()
+                    .map(|r| (r.instance.clone(), r.native_id.clone()))
+                    .collect();
+                let before_len = self.rows.len();
+                for row in page.drain(..) {
+                    let key = (row.instance.clone(), row.native_id.clone());
+                    if known.insert(key) {
+                        self.rows.push(row);
+                    }
+                }
+                // Dedupe can only shrink the page; if nothing survived
+                // and the store still says there is more, keep going
+                // from the new tail rather than offering a dead button.
+                if self.rows.len() == before_len && !self.exhausted {
+                    if let Some(tail) = self.rows.last() {
+                        let cursor = keyset_of(tail);
+                        if Some(&cursor) != self.next_before.as_ref() {
+                            self.next_before = Some(cursor);
+                        } else {
+                            self.exhausted = true;
+                        }
+                    } else {
+                        self.exhausted = true;
+                    }
+                } else if let Some(tail) = self.rows.last() {
+                    self.next_before = Some(keyset_of(tail));
+                }
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
 
     fn reload_detail(&mut self) {
         if !self.detail_open {
             self.detail = None;
             self.detail_md = Vec::new();
+            self.detail_mds = Vec::new();
             return;
         }
         self.detail = self.selected_row().and_then(|row| {
@@ -368,10 +471,16 @@ impl App {
                 .ok()
                 .filter(|thread| !thread.is_empty())
         });
-        self.detail_md = match &self.detail {
-            Some(thread) => markdown::parse(&thread[0].body_md).collect(),
+        // Parse EVERY thread row (root + replies), aligned by index
+        // with `detail`; replies render from `detail_mds` as markdown.
+        self.detail_mds = match &self.detail {
+            Some(thread) => thread
+                .iter()
+                .map(|row| markdown::parse(&row.body_md).collect())
+                .collect(),
             None => Vec::new(),
         };
+        self.detail_md = self.detail_mds.first().cloned().unwrap_or_default();
     }
 
     fn selected_row(&self) -> Option<&ItemRow> {
@@ -437,6 +546,16 @@ impl App {
 
     fn set_source(&mut self, source: Option<String>) {
         self.source = source;
+        // A conversation filter belongs to the old source's id space.
+        self.conversation = None;
+        self.selected = 0;
+        self.reload();
+    }
+
+    /// Jump to one conversation of the active source (or back to all
+    /// conversations with `None`): reset selection + paging, reload.
+    fn set_conversation(&mut self, conversation: Option<String>) {
+        self.conversation = conversation;
         self.selected = 0;
         self.reload();
     }
@@ -464,7 +583,12 @@ impl App {
         if open {
             if let Some(row) = self.selected_row() {
                 let key = one_place_sdk::item::ItemKey::new(&row.instance, &row.native_id);
-                let _ = self.app.mark_read(&key);
+                // Opening marks the WHOLE thread read atomically
+                // (root + replies, socket parent included); single-item
+                // mark_read is the fallback if that ever errors.
+                if self.app.mark_thread_read(&key).is_err() {
+                    let _ = self.app.mark_read(&key);
+                }
                 self.reload();
             }
         } else {
@@ -509,6 +633,10 @@ impl App {
                 action: CommandAction::SelectSource(None),
             },
             Command {
+                label: "Go to all conversations".into(),
+                action: CommandAction::SelectConversation(None),
+            },
+            Command {
                 label: "Mark everything read".into(),
                 action: CommandAction::MarkAllRead,
             },
@@ -541,6 +669,16 @@ impl App {
             commands.push(Command {
                 label: format!("Go to {instance}"),
                 action: CommandAction::SelectSource(Some(instance)),
+            });
+        }
+        // One jump command per conversation of the active source —
+        // cheap because the roll-ups are already loaded for the rail.
+        for conversation in &self.conversations {
+            commands.push(Command {
+                label: format!("Go to {}", conversation.label),
+                action: CommandAction::SelectConversation(Some(
+                    conversation.conversation_id.clone(),
+                )),
             });
         }
         for (kind, label) in [
@@ -687,6 +825,13 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
         Message::SelectSource(source) => {
             state.palette_close_helper();
             state.set_source(source);
+        }
+        Message::SelectConversation(conversation) => {
+            state.palette_close_helper();
+            state.set_conversation(conversation);
+        }
+        Message::LoadMore => {
+            state.load_more();
         }
         Message::ToggleKindFilter(kind) => {
             state.kind_filter = if state.kind_filter == Some(kind) {
@@ -951,6 +1096,7 @@ impl CommandAction {
     fn into_message(self) -> Message {
         match self {
             Self::SelectSource(source) => Message::SelectSource(source),
+            Self::SelectConversation(conversation) => Message::SelectConversation(conversation),
             Self::ToggleKindFilter(kind) => Message::ToggleKindFilter(kind),
             Self::Refresh => Message::Refresh,
             Self::MarkAllRead => Message::MarkAllRead,
@@ -1702,7 +1848,46 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
             state.kind_unread("message"),
             state.kind_filter == Some(EventKind::Message),
             t,
-        ))
+        ));
+
+    // Channels: conversations of the active source. Only renders when
+    // the provider populates conversation identity — mock/other
+    // plugins keep exactly today's rail.
+    if !state.conversations.is_empty() {
+        content = content
+            .push(space::vertical().height(Length::Fixed(18.0)))
+            .push(micro_label("Channels", t))
+            .push(src_row(
+                "All conversations".to_owned(),
+                t.ink,
+                None,
+                None,
+                state.conversation.is_none(),
+                Message::SelectConversation(None),
+                t,
+            ));
+        for summary in &state.conversations {
+            let label = if summary.unread > 0 {
+                format!("{} · {}", summary.label, summary.unread)
+            } else {
+                summary.label.clone()
+            };
+            content = content.push(src_row(
+                label,
+                // Accent badge follows attention: the row helper colors
+                // a nonzero count accent; attention rows additionally
+                // get the accent dot treatment via the count glyph.
+                t.accent,
+                Some(summary.unread.max(0) as u64),
+                None,
+                state.conversation.as_deref() == Some(summary.conversation_id.as_str()),
+                Message::SelectConversation(Some(summary.conversation_id.clone())),
+                t,
+            ));
+        }
+    }
+
+    content = content
         .push(space::vertical().height(Length::Fixed(18.0)))
         .push(micro_label("View", t))
         .push(src_row(
@@ -1743,12 +1928,34 @@ fn micro_label(label: impl Into<String>, t: Tokens) -> Element<'static, Message>
 }
 
 fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
-    let rows: Vec<Element<'_, Message>> = state
+    let mut rows: Vec<Element<'_, Message>> = state
         .rows
         .iter()
         .enumerate()
         .map(|(index, item)| inbox_row(index, item, state.selected == index, t))
         .collect();
+
+    // Keyset paging: offer the next page at the bottom of the list.
+    // Hidden while searching (search is not paged) and once exhausted.
+    if !state.exhausted && !state.rows.is_empty() && !state.searching {
+        rows.push(
+            button(text("Load more").size(12.5).color(t.dim))
+                .on_press(Message::LoadMore)
+                .padding([8, 14])
+                .width(Length::Fill)
+                .style(move |_theme: &Theme, _status| button::Style {
+                    background: None,
+                    border: iced::Border {
+                        color: t.line,
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                    text_color: t.dim,
+                    ..Default::default()
+                })
+                .into(),
+        );
+    }
 
     let list = if state.rows.is_empty() {
         column![container(
@@ -1928,18 +2135,47 @@ fn inbox_row(index: usize, item: &ItemRow, selected: bool, t: Tokens) -> Element
     .align_y(Alignment::Center);
 
     let snippet: String = snippet_of(item);
-    let meta = row![
+    // Conversation context when the provider supplies it, else the
+    // instance name (today's behaviour for mock/other plugins).
+    let context = item
+        .context_label
+        .clone()
+        .unwrap_or_else(|| item.instance.clone());
+    let mut meta = row![
         text(item.actor.clone()).size(13).font(Font {
             weight: iced::font::Weight::Bold,
             ..Font::DEFAULT
         }),
-        text(&item.instance).size(11).color(t.faint),
+        text(context),
         text(humanize_age(&item.occurred_at))
             .size(11)
             .color(t.faint),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    // Replies (thread_id set, and not the thread root itself) get a
+    // small marker so a flat inbox page reads as a thread.
+    if item
+        .thread_id
+        .as_deref()
+        .is_some_and(|tid| tid != item.native_id)
+    {
+        meta = meta.push(text("↳ thread").size(11).color(t.faint));
+    }
+    // Attachment chip: providers (Slack) append 📎 to the body.
+    if item.body_md.contains('📎') {
+        meta = meta.push(container(text("📎").size(10)).padding([1, 6]).style(
+            move |_theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(t.accent_soft)),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+    }
+    let meta: Element<'_, Message> = meta.into();
 
     let text_col = column![meta, head_row, text(snippet).size(12.5).color(t.dim)]
         .spacing(1)
@@ -2010,9 +2246,15 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
 
     let root = &thread[0];
     let kind_label = root.kind.label();
+    // Conversation context in the header when the provider has one;
+    // otherwise the instance name, exactly as before.
+    let header_context = root
+        .context_label
+        .clone()
+        .unwrap_or_else(|| root.instance.clone());
 
     let mut rows: Vec<Element<'_, Message>> = vec![
-        micro_label(format!("{kind_label} · {}", root.instance), t),
+        micro_label(format!("{kind_label} · {header_context}"), t),
         text(root.title_md.clone())
             .size(15)
             .font(Font {
@@ -2060,8 +2302,17 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
     });
     rows.push(body_card.into());
 
-    // Thread replies.
-    for reply_row in thread.iter().skip(1) {
+    // Thread replies: rendered as markdown from the pre-parsed
+    // `detail_mds` (aligned with `thread` by index). Replies beyond
+    // the parse (should not happen) fall back to plain text.
+    for (index, reply_row) in thread.iter().enumerate().skip(1) {
+        let reply_md: Element<'_, Message> = match state.detail_mds.get(index) {
+            Some(items) => markdown::view(items.iter(), current_theme(state)).map(Message::OpenUrl),
+            None => text(reply_row.body_md.clone())
+                .size(12.5)
+                .color(t.ink)
+                .into(),
+        };
         let reply_body = column![
             row![
                 text(reply_row.actor.clone()).size(12).font(Font {
@@ -2074,7 +2325,7 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text(reply_row.body_md.clone()).size(12.5).color(t.ink),
+            reply_md,
         ]
         .spacing(2)
         .padding(Padding {
@@ -2268,6 +2519,27 @@ fn parse_options_fields(raw: &str) -> Result<toml::Table, String> {
     Ok(options)
 }
 
+/// The keyset cursor pointing just past `row` in inbox order.
+///
+/// Mirrors the store exactly: `page()` orders by
+/// `occurred_at DESC, instance DESC, native_id DESC` over the stored
+/// RFC3339-Millis text, and the `before` predicate is the row-value
+/// `(occurred_at, instance, native_id) < (?, ?, ?)` against that same
+/// text. So the cursor carries the row's `occurred_at` formatted the
+/// way the store writes it — `to_rfc3339_opts(SecondsFormat::Millis,
+/// true)`, e.g. `2026-12-19T01:02:03.456Z` — plus instance/native_id
+/// verbatim. Lexicographic order of that text is chronological order,
+/// which is what makes the comparison work.
+fn keyset_of(row: &ItemRow) -> Keyset {
+    Keyset {
+        occurred_at: row
+            .occurred_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        instance: row.instance.clone(),
+        native_id: row.native_id.clone(),
+    }
+}
+
 fn snippet_of(item: &ItemRow) -> String {
     let body = &item.body_md;
     let first_line = body.lines().next().unwrap_or("");
@@ -2301,7 +2573,9 @@ fn humanize_age(when: &chrono::DateTime<chrono::Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_options_fields;
+    use super::{keyset_of, parse_options_fields};
+    use one_place_core::store::ItemRow;
+    use one_place_sdk::EventKind;
 
     #[test]
     fn options_fields_parse_types_and_skip_empties() {
@@ -2322,6 +2596,104 @@ mod tests {
             Some(45)
         );
         assert_eq!(table.len(), 4, "the empty pair is skipped");
+    }
+
+    fn row(instance: &str, native_id: &str, occurred_at: &str) -> ItemRow {
+        ItemRow {
+            instance: instance.to_owned(),
+            native_id: native_id.to_owned(),
+            kind: EventKind::Message,
+            actor: "Wael".into(),
+            title_md: "t".into(),
+            body_md: "b".into(),
+            url: None,
+            thread_id: None,
+            thread_order: None,
+            conversation_id: None,
+            context_label: None,
+            version: 1,
+            source_unread: true,
+            attention: false,
+            occurred_at: occurred_at.parse().unwrap(),
+            first_seen_at: occurred_at.parse().unwrap(),
+            read_below_version: 0,
+            dismissed_at: None,
+        }
+    }
+
+    #[test]
+    fn keyset_of_matches_store_text_format() {
+        // The store persists occurred_at as RFC3339 with exactly
+        // millisecond precision (`2026-12-19T01:02:03.456Z`); the
+        // cursor must reproduce that text, or the `<` row-value
+        // predicate would skip/duplicate a boundary row.
+        let r = row("slack", "C1:1000", "2026-12-19T01:02:03.456Z");
+        let k = keyset_of(&r);
+        assert_eq!(k.occurred_at, "2026-12-19T01:02:03.456Z");
+        assert_eq!(k.instance, "slack");
+        assert_eq!(k.native_id, "C1:1000");
+    }
+
+    #[test]
+    fn keyset_of_truncates_to_millis_like_the_store() {
+        // Stored rows are normalized to millisecond precision on
+        // write; a sub-millisecond occurred_at must format the same
+        // way (round-trip: parse the cursor text back, re-format,
+        // get the same text).
+        let r = row("slack", "1", "2026-12-19T01:02:03.456789Z");
+        let k = keyset_of(&r);
+        assert_eq!(k.occurred_at, "2026-12-19T01:02:03.456Z");
+        let reparsed: ItemRow = row("slack", "1", &k.occurred_at);
+        assert_eq!(keyset_of(&reparsed), k, "cursor is a fixed point");
+    }
+
+    #[test]
+    fn keyset_ordering_matches_inbox_order() {
+        // Inbox order is occurred_at DESC, instance DESC, native_id
+        // DESC; the `before` predicate `(ts, instance, native) < cursor`
+        // must therefore select exactly the rows after the cursor row.
+        let cursor = keyset_of(&row("slack", "C2:9", "2026-12-19T01:00:00.000Z"));
+        let triple = |k: &one_place_core::store::Keyset| {
+            (
+                k.occurred_at.clone(),
+                k.instance.clone(),
+                k.native_id.clone(),
+            )
+        };
+        // Rows AFTER the cursor in inbox (DESC) order have SMALLER
+        // triples — that is exactly what the `<` predicate selects.
+        let after: Vec<_> = [
+            // older timestamp
+            row("slack", "C9:1", "2026-12-19T00:59:59.999Z"),
+            // same timestamp, instance sorts before "slack"
+            row("slac", "C1:1", "2026-12-19T01:00:00.000Z"),
+            // same ts+instance, native_id sorts before the cursor's
+            row("slack", "C2:0", "2026-12-19T01:00:00.000Z"),
+        ]
+        .iter()
+        .map(keyset_of)
+        .filter(|k| triple(k) < triple(&cursor))
+        .collect();
+        assert_eq!(after.len(), 3, "all later rows pass the predicate");
+
+        // Rows BEFORE the cursor (already on page 1) plus the cursor
+        // row itself must NOT pass: strict `<` excludes the boundary.
+        let before_cursor: Vec<_> = [
+            // the cursor row itself
+            row("slack", "C2:9", "2026-12-19T01:00:00.000Z"),
+            // newer timestamp
+            row("slack", "C1:1", "2026-12-19T01:00:00.001Z"),
+            // same ts+instance, native_id sorts after the cursor's
+            row("slack", "C2:a", "2026-12-19T01:00:00.000Z"),
+        ]
+        .iter()
+        .map(keyset_of)
+        .filter(|k| triple(k) < triple(&cursor))
+        .collect();
+        assert!(
+            before_cursor.is_empty(),
+            "cursor and earlier rows are excluded: {before_cursor:?}"
+        );
     }
 
     #[test]
