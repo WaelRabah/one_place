@@ -176,7 +176,6 @@ struct App {
     /// (mock etc.) — the section then simply does not render.
     conversations: Vec<ConversationSummary>,
     detail: Option<Vec<ItemRow>>,
-    ///
     /// Keyset cursor for the NEXT inbox page: `Some` only past the
     /// first page, built from the last loaded row by [`keyset_of`].
     /// Reset by every [`App::reload`]; `LoadMore` advances it.
@@ -1868,18 +1867,20 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
                 t,
             ));
         for summary in &state.conversations {
-            let label = if summary.unread > 0 {
-                format!("{} · {}", summary.label, summary.unread)
+            // Badge: the row helper already renders the count (accent
+            // when nonzero), so the label stays plain. Attention
+            // (mention/review) outranks the plain unread total — both
+            // cannot show in one glyph, and the accent count is the
+            // thing that needs you.
+            let badge = if summary.attention > 0 {
+                summary.attention
             } else {
-                summary.label.clone()
+                summary.unread
             };
             content = content.push(src_row(
-                label,
-                // Accent badge follows attention: the row helper colors
-                // a nonzero count accent; attention rows additionally
-                // get the accent dot treatment via the count glyph.
-                t.accent,
-                Some(summary.unread.max(0) as u64),
+                summary.label.clone(),
+                t.ink,
+                Some(badge.max(0) as u64),
                 None,
                 state.conversation.as_deref() == Some(summary.conversation_id.as_str()),
                 Message::SelectConversation(Some(summary.conversation_id.clone())),
@@ -2147,7 +2148,7 @@ fn inbox_row(index: usize, item: &ItemRow, selected: bool, t: Tokens) -> Element
             weight: iced::font::Weight::Bold,
             ..Font::DEFAULT
         }),
-        text(context),
+        text(context).size(11).color(t.faint),
         text(humanize_age(&item.occurred_at))
             .size(11)
             .color(t.faint),
