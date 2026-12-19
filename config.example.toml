@@ -53,7 +53,10 @@ plugin = "slack"
 plugin = "graph-mail"
 tenant_id = "00000000-0000-0000-0000-000000000000"
 client_id = "00000000-0000-0000-0000-000000000000"
-# folder = "inbox"        # any well-known or custom folder name
+# folder = "inbox"        # single-folder default (any well-known name)
+# folders = ["inbox", "sentitems"]   # sync several folders; each keeps
+#                                    # its own delta cursor, mail is
+#                                    # navigable per folder in the rail
 # poll_secs = 60
 
 # ---------------------------------------------------------------------------
