@@ -1,0 +1,24 @@
+[package]
+name = "one-place"
+version = "0.1.0"
+edition = "2021"
+description = "One Place — one window for all your work communication. Composition root: Iced UI over the host + every plugin crate."
+license = "MIT"
+
+[dependencies]
+one-place-core = { path = "../core" }
+one-place-github = { path = "../github" }
+one-place-gitlab = { path = "../gitlab" }
+one-place-mock = { path = "../mock" }
+one-place-graph-mail = { path = "../graph-mail" }
+one-place-slack = { path = "../slack" }
+one-place-sdk = { path = "../sdk" }
+
+chrono.workspace = true
+iced = { version = "0.14", features = ["markdown", "tokio"] }
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

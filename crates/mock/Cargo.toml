@@ -1,0 +1,16 @@
+[package]
+name = "one-place-mock"
+version = "0.1.0"
+edition = "2021"
+description = "Built-in mock/demo source plugin for One Place (synthetic items; no network)."
+license = "MIT"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+one-place-sdk = { path = "../sdk" }
+tokio.workspace = true
+uuid.workspace = true
+
+[features]
+default = []

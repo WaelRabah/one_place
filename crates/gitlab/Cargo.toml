@@ -1,0 +1,22 @@
+[package]
+name = "one-place-gitlab"
+version = "0.1.0"
+edition = "2021"
+description = "GitLab plugin: to-do inbox over /api/v4/todos with Private-Token auth and snapshot polling."
+license = "MIT"
+
+[dependencies]
+one-place-sdk = { path = "../sdk" }
+
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+one-place-core = { path = "../core" }
+tempfile.workspace = true
