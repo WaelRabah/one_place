@@ -164,7 +164,11 @@ impl App {
             Arc::clone(app.store()),
             Arc::clone(&app),
             Arc::new(ingestor),
-        );
+        )
+        // Production posture: tokens live in the OS keychain (service
+        // "one-place", account "<instance>:<key>") — never in
+        // config.toml or the database.
+        .with_keychain();
         supervisor.register("mock", Arc::new(|| Arc::new(one_place_mock::MockPlugin)));
         supervisor.register(
             "github",
@@ -223,6 +227,29 @@ impl App {
 
     /// Re-query everything the UI shows. Cheap, indexed, and the single
     /// source of truth for view state.
+    /// Persist ui preferences (theme, motion) into the config file so
+    /// they survive restarts. Best effort: a read-only config path just
+    /// logs.
+    fn persist_ui_prefs(&mut self) {
+        let mut config = self.config.clone();
+        config.ui.theme = Some(if self.dark {
+            "dark".into()
+        } else {
+            "light".into()
+        });
+        config.ui.reduced_motion = Some(self.reduced_motion);
+        match one_place_core::config::Config::default_path() {
+            Ok(path) => {
+                if let Err(e) = config.save_to(&path) {
+                    tracing::warn!(error = %e, "could not save ui prefs");
+                } else {
+                    self.config = config;
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "no config path"),
+        }
+    }
+
     fn reload(&mut self) {
         match self.app.page(&self.page_query()) {
             Ok(rows) => {
@@ -489,12 +516,16 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::Tick => {}
-        Message::ToggleTheme => state.dark = !state.dark,
+        Message::ToggleTheme => {
+            state.dark = !state.dark;
+            state.persist_ui_prefs();
+        }
         Message::ToggleReducedMotion => {
             state.reduced_motion = !state.reduced_motion;
             if state.reduced_motion {
                 state.detail_slide = Animation::new(state.detail_open);
             }
+            state.persist_ui_prefs();
         }
         Message::SelectSource(source) => {
             state.palette_close_helper();
@@ -592,7 +623,10 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                 Key::Character(ref ch) => match ch.as_str() {
                     "r" => return update(state, Message::Refresh),
                     "d" => return update(state, Message::DismissSelected),
-                    "t" => state.dark = !state.dark,
+                    "t" => {
+                        state.dark = !state.dark;
+                        state.persist_ui_prefs();
+                    }
                     "u" => return update(state, Message::ToggleUnreadOnly),
                     other => {
                         if let Ok(digit) = other.parse::<usize>() {
