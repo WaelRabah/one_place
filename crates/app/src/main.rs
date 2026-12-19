@@ -329,7 +329,10 @@ impl App {
             enabled_instances: self.enabled_instance_filter(),
             kind: self.kind_filter,
             conversation_id: self.conversation.clone(),
-            ascending: false,
+            // A selected conversation reads chronologically (oldest
+            // first); the store flips the keyset with the order, so
+            // `load_more` continues forward from the last row.
+            ascending: self.conversation.is_some(),
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,
@@ -586,18 +589,37 @@ impl App {
         )
     }
 
+    /// Drop the source, conversation and selection together. A
+    /// conversation filter belongs to the source's id space, and once
+    /// the source is hidden the channel rail can no longer show it, so
+    /// keeping `conversation` would leave an empty inbox with no
+    /// visible control.
+    fn clear_active_source(&mut self) {
+        self.source = None;
+        self.conversation = None;
+        self.selected = 0;
+    }
+
     /// Flip a source's enabled flag in config. Disabling the source
-    /// currently being viewed clears the selection first (like
-    /// removal): the store's explicit-instance bypass would otherwise
-    /// keep its history on screen in the unified view.
+    /// currently being viewed clears the active view first: the store's
+    /// explicit-instance bypass would otherwise keep its history on
+    /// screen in the unified view.
     fn toggle_source_enabled(&mut self, instance: &str) {
         let Some(source) = self.config.sources.get_mut(instance) else {
             return;
         };
         source.enabled = !source.enabled;
         if !source.enabled && self.source.as_deref() == Some(instance) {
-            self.source = None;
-            self.selected = 0;
+            self.clear_active_source();
+        }
+    }
+
+    /// Remove a source from config. Removing the viewed source clears
+    /// the active view the same way disabling does.
+    fn remove_source(&mut self, instance: &str) {
+        self.config.sources.remove(instance);
+        if self.source.as_deref() == Some(instance) {
+            self.clear_active_source();
         }
     }
 
@@ -1044,10 +1066,7 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             return state.apply_config_changes();
         }
         Message::SettingsRemoveSource(instance) => {
-            state.config.sources.remove(&instance);
-            if state.source.as_deref() == Some(instance.as_str()) {
-                state.source = None;
-            }
+            state.remove_source(&instance);
             return state.apply_config_changes();
         }
         Message::SettingsPickPlugin(plugin) => {
@@ -3014,6 +3033,7 @@ mod tests {
     fn disabling_active_source_clears_selection() {
         let mut app = bare_app();
         app.source = Some("slack-acme".into());
+        app.conversation = Some("C1".into());
         app.selected = 3;
         app.toggle_source_enabled("slack-acme");
         assert!(
@@ -3021,15 +3041,60 @@ mod tests {
             "flag flipped off"
         );
         assert_eq!(app.source, None, "active source cleared on disable");
+        assert_eq!(app.conversation, None, "conversation cleared on disable");
         assert_eq!(app.selected, 0);
 
-        // Disabling a different source leaves the selection alone, and
+        // Disabling a different source leaves the active view alone, and
         // re-enabling the active source keeps it selected.
         let mut app = bare_app();
         app.source = Some("slack-acme".into());
+        app.conversation = Some("C1".into());
+        app.selected = 3;
         app.toggle_source_enabled("demo"); // demo starts disabled -> enable
         assert!(app.config.sources["demo"].enabled);
         assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.conversation.as_deref(), Some("C1"));
+        assert_eq!(app.selected, 3);
+
+        app.toggle_source_enabled("demo"); // disable the other source
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.conversation.as_deref(), Some("C1"));
+        assert_eq!(app.selected, 3);
+    }
+
+    #[test]
+    fn removing_active_source_clears_selection() {
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.conversation = Some("C1".into());
+        app.selected = 3;
+        app.remove_source("slack-acme");
+        assert!(!app.config.sources.contains_key("slack-acme"));
+        assert_eq!(app.source, None, "active source cleared on remove");
+        assert_eq!(app.conversation, None, "conversation cleared on remove");
+        assert_eq!(app.selected, 0);
+
+        // Removing a different source leaves the active view alone.
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.conversation = Some("C1".into());
+        app.selected = 3;
+        app.remove_source("demo");
+        assert!(!app.config.sources.contains_key("demo"));
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.conversation.as_deref(), Some("C1"));
+        assert_eq!(app.selected, 3);
+    }
+
+    #[test]
+    fn page_query_is_ascending_only_for_a_conversation() {
+        let mut app = bare_app();
+        assert!(!app.page_query().ascending, "inbox reads newest-first");
+        app.conversation = Some("C1".into());
+        assert!(
+            app.page_query().ascending,
+            "conversation reads oldest-first"
+        );
     }
 
     #[test]
@@ -3264,6 +3329,58 @@ mod tests {
         assert_eq!(app.conversations.len(), 1);
         assert_eq!(app.conversations[0].conversation_id, "C-shared");
         assert_eq!(app.conversations[0].label, "#demo-eng");
+    }
+
+    #[test]
+    fn conversation_reads_oldest_first_and_load_more_continues_forward() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        let mut app = bare_app();
+        let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+        let total = super::PAGE_SIZE as usize + 3;
+        let base: chrono::DateTime<chrono::Utc> = "2026-01-01T00:00:00.000Z".parse().unwrap();
+        let items: Vec<Item> = (0..total)
+            .map(|i| {
+                let mut item = Item::new(
+                    ItemKey::new("slack-acme", format!("m{i:03}")),
+                    EventKind::Message,
+                );
+                item.title = format!("message {i}");
+                item.actor = "Wael".into();
+                item.body = Body::plain("body");
+                item.conversation_id = Some("C1".into());
+                item.context_label = Some("#eng".into());
+                item.occurred_at = base + chrono::Duration::minutes(i as i64);
+                item
+            })
+            .collect();
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new("slack-acme", Some(new_snapshot_id()), items, vec![], None).unwrap(),
+            ))
+            .unwrap();
+
+        app.source = Some("slack-acme".into());
+        app.conversation = Some("C1".into());
+        app.reload();
+        assert_eq!(app.rows.len(), super::PAGE_SIZE as usize);
+        assert_eq!(app.rows[0].native_id, "m000", "oldest message first");
+        assert!(
+            app.rows
+                .windows(2)
+                .all(|w| w[0].occurred_at <= w[1].occurred_at),
+            "page is chronological"
+        );
+        assert!(!app.exhausted, "more rows remain");
+
+        app.load_more();
+        assert_eq!(app.rows.len(), total, "load_more appends the tail");
+        assert_eq!(app.rows[super::PAGE_SIZE as usize].native_id, "m100");
+        let native: Vec<&str> = app.rows.iter().map(|r| r.native_id.as_str()).collect();
+        let expected: Vec<String> = (0..total).map(|i| format!("m{i:03}")).collect();
+        assert_eq!(native, expected, "no duplicates or gaps across pages");
+        assert!(app.exhausted, "tail page is short");
     }
 
     #[test]
