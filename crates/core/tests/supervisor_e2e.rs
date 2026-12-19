@@ -82,7 +82,9 @@ async fn snapshot_refresh_disable_reenable_lifecycle() {
     // Enable -> paged snapshot lands, health goes healthy.
     h.supervisor.apply_config(&h.config("demo", &[])).await;
     wait_for("initial snapshot", || async { h.total() == 6 }).await;
-    assert_eq!(h.unread(), 6);
+    // Unread = the three items the provider reports unread (mention,
+    // review, CI); items arriving already-read land read (ADR 0003).
+    wait_for("unread settles", || async { h.unread() == 3 }).await;
     wait_for("healthy", || async {
         h.app
             .source_health()

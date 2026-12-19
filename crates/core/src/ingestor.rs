@@ -110,7 +110,11 @@ impl Ingestor {
                 if !diff.existed || diff.content_changed {
                     report.changed += 1;
                 }
-                if diff.unread_flipped_to_read {
+                // Provider-read semantics (ADR 0003): a brand-new item
+                // that arrives already read at the provider (GitHub
+                // `all=true` listings) starts read locally; an existing
+                // item flipping unread -> read advances its cutoff.
+                if diff.unread_flipped_to_read || (!diff.existed && !item.source_unread) {
                     advance_read_below(tx, &item.key.instance, &item.key.native_id, version)?;
                     report.unread_cleared += 1;
                 }
@@ -432,6 +436,20 @@ mod tests {
             row.attention,
             "attention is content, unaffected by the flip"
         );
+    }
+
+    #[test]
+    fn already_read_new_item_lands_read_not_unread() {
+        let (_dir, ing) = setup();
+        let store = &ing.store;
+        let mut read_item = item("gh", "old-thread", "provider already read this");
+        read_item.source_unread = false;
+        let report = ing
+            .handle(batch("gh", None, vec![read_item], None))
+            .unwrap();
+        assert_eq!(report.unread_cleared, 1);
+        let row = store.get_item("gh", "old-thread").unwrap().unwrap();
+        assert!(!row.unread(), "arrives-read items start read (ADR 0003)");
     }
 
     #[test]

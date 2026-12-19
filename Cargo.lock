@@ -2534,6 +2534,7 @@ dependencies = [
  "iced",
  "one-place-core",
  "one-place-github",
+ "one-place-gitlab",
  "one-place-mock",
  "one-place-sdk",
  "tempfile",
@@ -2548,6 +2549,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "one-place-github",
+ "one-place-gitlab",
  "one-place-mock",
  "one-place-sdk",
  "reqwest",
@@ -2584,12 +2587,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "one-place-core",
  "one-place-sdk",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
- "uuid",
+ "tracing",
 ]
 
 [[package]]

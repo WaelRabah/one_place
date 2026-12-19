@@ -212,6 +212,7 @@ mod tests {
         item.title = title.to_owned();
         item.actor = "Wael".into();
         item.occurred_at = "2026-12-19T01:00:00.000Z".parse().unwrap();
+        item.source_unread = true;
         item
     }
 

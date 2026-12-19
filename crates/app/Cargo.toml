@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 one-place-core = { path = "../core" }
 one-place-github = { path = "../github" }
+one-place-gitlab = { path = "../gitlab" }
 one-place-mock = { path = "../mock" }
 one-place-sdk = { path = "../sdk" }
 

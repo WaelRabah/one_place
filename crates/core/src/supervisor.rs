@@ -89,6 +89,15 @@ impl Supervisor {
         self
     }
 
+    /// Provide a secret store (tests inject an in-memory one preloaded
+    /// with tokens; the app uses the keychain).
+    pub fn with_secret_store(mut self, store: Arc<dyn one_place_sdk::SecretStore>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("supervisor not yet shared")
+            .secrets = store;
+        self
+    }
+
     pub fn register(&self, plugin_id: &str, factory: PluginFactory) -> &Self {
         self.registry
             .lock()

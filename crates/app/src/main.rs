@@ -170,6 +170,10 @@ impl App {
             "github",
             Arc::new(|| Arc::new(one_place_github::GithubPlugin)),
         );
+        supervisor.register(
+            "gitlab",
+            Arc::new(|| Arc::new(one_place_gitlab::GitlabPlugin)),
+        );
         let supervisor = Arc::new(supervisor);
 
         let config = load_or_seed_config();
