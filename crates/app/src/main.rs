@@ -981,9 +981,13 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             if state.settings_open {
                 return match key {
                     Key::Named(Named::Escape) => update(state, Message::ToggleSettings),
-                    Key::Character(ref ch)
-                        if command && (ch.as_str() == "," || ch.as_str() == "k") =>
-                    {
+                    // Cmd+K must reach the palette from Settings too;
+                    // closing settings first keeps one route at a time.
+                    Key::Character(ref ch) if command && ch.as_str() == "k" => {
+                        state.settings_open = false;
+                        state.toggle_palette()
+                    }
+                    Key::Character(ref ch) if command && ch.as_str() == "," => {
                         update(state, Message::ToggleSettings)
                     }
                     _ => Task::none(),
@@ -1025,7 +1029,13 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
                         if let Ok(digit) = other.parse::<usize>() {
                             if (1..=9).contains(&digit) {
                                 let index = digit - 1;
-                                let sources = state.rail_sources();
+                                let sources: Vec<_> = state
+                                    .rail_sources()
+                                    .into_iter()
+                                    .filter(|(name, _, _)| {
+                                        state.config.sources.get(name).is_some_and(|s| s.enabled)
+                                    })
+                                    .collect();
                                 if index < sources.len() {
                                     let instance = sources[index].0.clone();
                                     state.set_source(Some(instance));
@@ -1734,7 +1744,13 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
             t,
         ),
     ];
-    // Soft number shortcuts for the first instances.
+    // Soft number shortcuts for the first instances. Disabled sources
+    // vanish from navigation (their history stays, per core filtering);
+    // they remain re-enableable from Settings and the palette.
+    let sources: Vec<_> = sources
+        .into_iter()
+        .filter(|(name, _, _)| state.config.sources.get(name).is_some_and(|s| s.enabled))
+        .collect();
     for (i, (instance, unread, health)) in sources.iter().enumerate() {
         if i < 8 {
             let _ = i;
@@ -2251,7 +2267,9 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
         })
         .width(Length::Fixed(width));
 
-    container(content)
+    // The whole thread scrolls in the pane — a long Slack/Outlook
+    // thread must never be clipped at the window edge.
+    container(scrollable(content).height(Length::Fill))
         .width(Length::Fixed(width))
         .height(Length::Fill)
         .style(move |_theme: &Theme| container::Style {
@@ -2474,14 +2492,20 @@ mod tests {
             "Go to slack-acme",
             "Disable slack-acme",
         ] {
-            assert!(ls.iter().any(|l| l == expected), "missing {expected:?} in {ls:?}");
+            assert!(
+                ls.iter().any(|l| l == expected),
+                "missing {expected:?} in {ls:?}"
+            );
         }
         app.sidebar_open = false;
         app.detail_open = true;
         app.unread_only = true;
         let ls = labels(&app);
         for expected in ["Show sidebar", "Close reader", "Show read and unread"] {
-            assert!(ls.iter().any(|l| l == expected), "missing {expected:?} in {ls:?}");
+            assert!(
+                ls.iter().any(|l| l == expected),
+                "missing {expected:?} in {ls:?}"
+            );
         }
     }
 
