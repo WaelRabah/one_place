@@ -112,6 +112,8 @@ pub struct Tokens {
     pub ok: Color,
     pub danger: Color,
     pub review: Color,
+    /// Amber for backoff/syncing states in the rail and status bar.
+    pub warn: Color,
     /// Per-source brand dots (mock rail + avatars).
     pub slack: Color,
     pub outlook: Color,
@@ -135,6 +137,7 @@ impl Tokens {
         ok: OK_LIGHT,
         danger: DANGER_LIGHT,
         review: REVIEW_LIGHT,
+        warn: rgb(0xb45309),
         slack: rgb(0x7c3aed),
         outlook: rgb(0x2563eb),
         gitlab: rgb(0xc2410c),
@@ -156,6 +159,7 @@ impl Tokens {
         ok: OK_DARK,
         danger: DANGER_DARK,
         review: REVIEW_DARK,
+        warn: rgb(0xd97706),
         slack: rgb(0xa78bfa),
         outlook: rgb(0x6ea8ff),
         gitlab: rgb(0xea7a45),
