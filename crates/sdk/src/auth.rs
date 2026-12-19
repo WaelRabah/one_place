@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 
+use crate::cursor::Cursor;
 use crate::secrets::{ScopedSecretStore, SecretStore};
 
 /// How a plugin asks the user to log in. Exactly one of these is in flight
@@ -39,6 +40,10 @@ pub struct PluginContext {
     pub http: reqwest::Client,
     /// Loopback redirect server config for OAuth-style flows.
     pub loopback: LoopbackConfig,
+    /// The instance's saved sync position, loaded by the supervisor when
+    /// the task starts. Plugins keep it in memory and send updates with
+    /// each batch; the host persists only what arrives on the wire.
+    pub cursor: Cursor,
 }
 
 /// A `[sources.X]` table as raw values, with typed extraction.
@@ -125,6 +130,7 @@ impl PluginContext {
             ),
             http: reqwest::Client::new(),
             loopback: LoopbackConfig::default(),
+            cursor: Cursor::new(),
         }
     }
 }

@@ -31,6 +31,11 @@ pub enum HostEvent {
     Health { instance: String, state: SyncState },
     /// The set of configured sources changed; rebuild the rail.
     SourcesChanged,
+    /// A plugin asked the user to log in.
+    Auth {
+        instance: String,
+        prompt: one_place_sdk::AuthPrompt,
+    },
 }
 
 pub struct AppService {
@@ -171,6 +176,14 @@ impl AppService {
         self.emit(HostEvent::Health {
             instance: instance.to_owned(),
             state,
+        });
+    }
+
+    /// The supervisor calls this when a plugin surfaces a login flow.
+    pub fn notify_auth(&self, instance: &str, prompt: one_place_sdk::AuthPrompt) {
+        self.emit(HostEvent::Auth {
+            instance: instance.to_owned(),
+            prompt,
         });
     }
 
