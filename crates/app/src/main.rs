@@ -349,11 +349,15 @@ impl App {
             .collect()
     }
 
-    /// The unified-view allowlist handed to the store. Always `Some`:
-    /// the app means the filter, so `Some(vec![])` (every source
-    /// disabled, or none configured) correctly shows nothing instead
-    /// of the store's unfiltered `None` default. An explicit source
-    /// selection bypasses it in the store.
+    /// The enabled-instance allowlist handed to the store. Always
+    /// `Some`: the app means the filter, so `Some(vec![])` (every
+    /// source disabled, or none configured) correctly shows nothing
+    /// instead of the store's unfiltered `None` default. Composition
+    /// with an explicit source selection differs by query: `page` /
+    /// `counts` bypass the allowlist when an instance is named,
+    /// while `conversations` composes — a disabled source's channels
+    /// must never appear in the rail even when it is the active
+    /// source.
     fn enabled_instance_filter(&self) -> Option<Vec<String>> {
         Some(self.enabled_instance_names())
     }
