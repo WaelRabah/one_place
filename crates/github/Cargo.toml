@@ -2,18 +2,21 @@
 name = "one-place-github"
 version = "0.1.0"
 edition = "2021"
-description = "GitHub source plugin for One Place: notifications API (+ optional Actions CI enrichment)."
+description = "GitHub notifications plugin: unread-thread inbox over /notifications with conditional etag polling."
 license = "MIT"
 
 [dependencies]
-async-trait.workspace = true
-base64 = "0.22"
-chrono.workspace = true
 one-place-sdk = { path = "../sdk" }
+
+async-trait.workspace = true
+chrono.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
-uuid.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+one-place-core = { path = "../core" }
+tempfile.workspace = true

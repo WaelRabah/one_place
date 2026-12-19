@@ -166,6 +166,10 @@ impl App {
             Arc::new(ingestor),
         );
         supervisor.register("mock", Arc::new(|| Arc::new(one_place_mock::MockPlugin)));
+        supervisor.register(
+            "github",
+            Arc::new(|| Arc::new(one_place_github::GithubPlugin)),
+        );
         let supervisor = Arc::new(supervisor);
 
         let config = load_or_seed_config();

@@ -2533,6 +2533,7 @@ dependencies = [
  "chrono",
  "iced",
  "one-place-core",
+ "one-place-github",
  "one-place-mock",
  "one-place-sdk",
  "tempfile",
@@ -2565,14 +2566,16 @@ name = "one-place-github"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "chrono",
+ "one-place-core",
  "one-place-sdk",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
- "uuid",
+ "tracing",
 ]
 
 [[package]]
