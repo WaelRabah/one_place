@@ -81,6 +81,35 @@ fn load_or_seed_config() -> Config {
     config
 }
 
+/// Configured graph-mail sources as `(instance, legacy folder)`. The
+/// pre-migration plugin kept one `folder` option (default `inbox`), so
+/// that is the folder its unlabelled legacy mail rows belong under.
+fn legacy_graph_mail_folders(config: &Config) -> Vec<(String, String)> {
+    config
+        .sources
+        .iter()
+        .filter(|(_, source)| source.plugin == "graph-mail")
+        .map(|(instance, source)| {
+            let folder = source
+                .options
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("inbox");
+            (instance.clone(), folder.to_owned())
+        })
+        .collect()
+}
+
+fn backfill_legacy_mail_folders(store: &Store, config: &Config) {
+    for (instance, folder) in legacy_graph_mail_folders(config) {
+        if let Err(e) = store.backfill_legacy_mail_folder(&instance, &folder) {
+            tracing::warn!(error = %e, instance, "could not backfill legacy mail folder");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -269,6 +298,7 @@ impl App {
         let supervisor = Arc::new(supervisor);
 
         let config = load_or_seed_config();
+        backfill_legacy_mail_folders(app.store(), &config);
         let dark = config.ui.theme.as_deref() == Some("dark");
         let reduced_motion = config.ui.reduced_motion.unwrap_or(false);
         let sidebar_open = config.ui.sidebar_open.unwrap_or(true);
@@ -3170,6 +3200,47 @@ mod tests {
         assert!(parse_options_fields("nope").is_err());
         assert!(parse_options_fields("=x").is_err());
         assert!(parse_options_fields("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_graph_mail_folders_come_from_legacy_folder_option() {
+        use super::legacy_graph_mail_folders;
+        use one_place_core::config::{Config, SourceConfig};
+
+        let mut config = Config::default();
+        let source = |plugin: &str, options: toml::Table| SourceConfig {
+            plugin: plugin.into(),
+            enabled: true,
+            options,
+        };
+        let mut custom = toml::Table::new();
+        custom.insert("folder".into(), toml::Value::String(" archive ".into()));
+        let mut blank = toml::Table::new();
+        blank.insert("folder".into(), toml::Value::String("   ".into()));
+        config.sources.insert(
+            "mail-default".into(),
+            source("graph-mail", toml::Table::new()),
+        );
+        config
+            .sources
+            .insert("mail-custom".into(), source("graph-mail", custom));
+        config
+            .sources
+            .insert("mail-blank".into(), source("graph-mail", blank));
+        config
+            .sources
+            .insert("slack-acme".into(), source("slack", toml::Table::new()));
+
+        let folders = legacy_graph_mail_folders(&config);
+        assert_eq!(
+            folders,
+            vec![
+                ("mail-blank".to_owned(), "inbox".to_owned()),
+                ("mail-custom".to_owned(), "archive".to_owned()),
+                ("mail-default".to_owned(), "inbox".to_owned()),
+            ],
+            "graph-mail only; trimmed custom folder; blank and absent default to inbox"
+        );
     }
 
     #[test]

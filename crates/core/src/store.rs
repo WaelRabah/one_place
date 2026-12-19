@@ -236,6 +236,20 @@ impl Store {
         let conn = self.conn.lock().expect("store connection poisoned");
         f(&conn)
     }
+
+    /// Label pre-0003 mail rows of `instance` (NULL folder) with the
+    /// instance's configured legacy folder. Rows already carrying a folder
+    /// and non-mail rows are left alone. Returns the rows changed.
+    pub fn backfill_legacy_mail_folder(&self, instance: &str, folder: &str) -> Result<usize> {
+        self.with_tx(|tx| {
+            tx.execute(
+                "UPDATE items SET folder = ?1
+                 WHERE instance = ?2 AND kind = 'mail' AND folder IS NULL",
+                rusqlite::params![folder, instance],
+            )
+            .map_err(Error::Sqlite)
+        })
+    }
 }
 
 fn default_db_path() -> Result<PathBuf> {
@@ -1917,33 +1931,52 @@ mod tests {
     }
 
     #[test]
-    fn migration_0003_backfills_pre_existing_mail_to_inbox() {
+    fn legacy_mail_folder_backfill_scopes_to_instance_mail_and_null() {
         let (_dir, store) = store();
+        // Pre-0003 mail: NULL folder, the rows the helper must label.
         let mut legacy = item("work-mail", "old1", "legacy");
         legacy.kind = EventKind::Mail;
-        // Simulate a pre-0003 row: written without a folder.
         legacy.folder = None;
         write(&store, &legacy, 1);
-        let mut slack = item("slack-acme", "s1", "chat");
+        // Same instance, already foldered: must keep its folder.
+        let mut filed = item("work-mail", "new1", "filed");
+        filed.kind = EventKind::Mail;
+        filed.folder = Some("sentitems".into());
+        write(&store, &filed, 1);
+        // Other mail instance with NULL folder: must stay NULL.
+        let mut other = item("other-mail", "old2", "other");
+        other.kind = EventKind::Mail;
+        other.folder = None;
+        write(&store, &other, 1);
+        // Non-mail row of the same instance name: must stay folderless.
+        let mut slack = item("work-mail", "chat1", "chat");
         slack.folder = None;
         write(&store, &slack, 1);
 
-        // The exact backfill statement shipped in migration 0003, applied
-        // the way run_migrations would (as part of that script).
-        store
-            .with_tx(|tx| {
-                tx.execute(
-                    "UPDATE items SET folder = 'inbox' WHERE kind = 'mail' AND folder IS NULL",
-                    [],
-                )
-                .map_err(Error::Sqlite)
-            })
+        let changed = store
+            .backfill_legacy_mail_folder("work-mail", "archive")
             .expect("backfill");
+        assert_eq!(
+            changed, 1,
+            "only the NULL-foldered mail row of the instance"
+        );
 
         let row = store.get_item("work-mail", "old1").unwrap().unwrap();
-        assert_eq!(row.folder.as_deref(), Some("inbox"));
-        let row = store.get_item("slack-acme", "s1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("archive"));
+        let row = store.get_item("work-mail", "new1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("sentitems"));
+        let row = store.get_item("other-mail", "old2").unwrap().unwrap();
+        assert_eq!(row.folder, None);
+        let row = store.get_item("work-mail", "chat1").unwrap().unwrap();
         assert_eq!(row.folder, None, "non-mail rows stay folderless");
+
+        assert_eq!(
+            store
+                .backfill_legacy_mail_folder("work-mail", "archive")
+                .unwrap(),
+            0,
+            "re-running is a no-op"
+        );
     }
 
     #[test]
@@ -2162,8 +2195,8 @@ mod tests {
         }
 
         // Reopening through the store applies 0003 on top: mail columns
-        // appear, the legacy mail row is backfilled to inbox, and the
-        // Slack conversation row is untouched.
+        // appear, the legacy mail row stays NULL-foldered (the app backfills
+        // it from config), and the Slack conversation row is untouched.
         let store = Store::open(Some(&path)).expect("open applies 0003");
         let slack = store.get_item("slack", "s1").expect("get").expect("row");
         assert_eq!(slack.conversation_id.as_deref(), Some("C1"));
@@ -2174,11 +2207,18 @@ mod tests {
             .get_item("work-mail", "m1")
             .expect("get")
             .expect("row survives");
+        assert_eq!(mail.folder, None, "legacy folder is unknown in SQL");
         assert_eq!(
-            mail.folder.as_deref(),
-            Some("inbox"),
-            "pre-0003 mail was inbox-only"
+            store
+                .backfill_legacy_mail_folder("work-mail", "archive")
+                .expect("config backfill"),
+            1
         );
+        let mail = store
+            .get_item("work-mail", "m1")
+            .expect("get")
+            .expect("row");
+        assert_eq!(mail.folder.as_deref(), Some("archive"));
         assert!(mail.recipients.is_empty());
         assert!(mail.attachments.is_empty());
 
@@ -2204,6 +2244,105 @@ mod tests {
             })
             .expect("count");
         assert_eq!(n, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn migrations_apply_in_order_from_main_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("main.sqlite3");
+
+        // Build a DB exactly as main left it: only migration 0001 recorded,
+        // with a legacy mail row that has no folder column yet.
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 )",
+            )
+            .expect("bootstrap");
+            conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+                .expect("0001");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at)
+                 VALUES (1, '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("record 0001");
+            conn.execute(
+                "INSERT INTO items (instance, native_id, kind, actor, title_md, body_md,
+                                    occurred_at, first_seen_at)
+                 VALUES ('work-mail', 'm1', 'mail', 'Dana', 'legacy', 'body',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("legacy mail row");
+        }
+
+        // Reopening applies 0002 (conversations), 0003 (mail), 0004
+        // (snapshot attempts) in version order.
+        let store = Store::open(Some(&path)).expect("open applies 0002..0004");
+        let versions: Vec<i64> = store
+            .with_read(|c| {
+                let mut stmt = c
+                    .prepare("SELECT version FROM schema_migrations ORDER BY version")
+                    .map_err(Error::Sqlite)?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(Error::Sqlite)?
+                    .collect::<std::result::Result<Vec<i64>, _>>()
+                    .map_err(Error::Sqlite)?;
+                Ok(rows)
+            })
+            .expect("versions");
+        assert_eq!(versions, vec![1, 2, 3, 4]);
+
+        // Conversation columns (0002) work.
+        let mut conv = item("slack", "c1", "chat");
+        conv.conversation_id = Some("C1".into());
+        conv.context_label = Some("#eng".into());
+        write(&store, &conv, 1);
+        let row = store.get_item("slack", "c1").unwrap().unwrap();
+        assert_eq!(row.conversation_id.as_deref(), Some("C1"));
+
+        // Mail columns (0003) work; the pre-existing mail row stays NULL.
+        let legacy = store.get_item("work-mail", "m1").unwrap().unwrap();
+        assert_eq!(legacy.folder, None);
+        let mut mail = item("work-mail", "m2", "fresh");
+        mail.kind = EventKind::Mail;
+        mail.folder = Some("inbox".into());
+        mail.recipients = vec!["Pat Doe".into()];
+        write(&store, &mail, 1);
+        let row = store.get_item("work-mail", "m2").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("inbox"));
+        assert_eq!(row.recipients, vec!["Pat Doe".to_owned()]);
+
+        // Snapshot attempts (0004) table exists and round-trips.
+        store
+            .with_tx(|tx| {
+                record_snapshot_attempt(tx, "work-mail", "snap-1")?;
+                assert!(snapshot_attempt_exists(tx, "work-mail", "snap-1")?);
+                Ok(())
+            })
+            .expect("attempts");
+
+        // Re-running migrations is idempotent.
+        store.run_migrations().expect("re-run");
+        let versions_after: Vec<i64> = store
+            .with_read(|c| {
+                let mut stmt = c
+                    .prepare("SELECT version FROM schema_migrations ORDER BY version")
+                    .map_err(Error::Sqlite)?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(Error::Sqlite)?
+                    .collect::<std::result::Result<Vec<i64>, _>>()
+                    .map_err(Error::Sqlite)?;
+                Ok(rows)
+            })
+            .expect("versions");
+        assert_eq!(versions_after, vec![1, 2, 3, 4]);
     }
 
     #[test]
