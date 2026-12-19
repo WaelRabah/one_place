@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+# Main-branch pushes queue (never cancel) so each commit gets its own
+# release and the newest commit's release is published last; superseded
+# pull-request runs are cancelled to save minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: fmt + clippy + test (${{ matrix.os }})
@@ -52,8 +59,8 @@ jobs:
   dmg:
     name: macOS DMG
     needs: check
-    # Every push to main (artifact per run) and every v* tag (input for
-    # the release job); pull_request builds are covered by `check`.
+    # Every push to main and every v* tag feed the release job below;
+    # pull_request builds are covered by `check`.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
@@ -69,12 +76,16 @@ jobs:
         run: cargo build --release -p one-place
 
       # Release builds off a tag are stamped with the tag's version;
-      # main-branch artifacts keep the Cargo version.
+      # every main-branch build is a rolling release stamped with the
+      # workflow run number (v0.1.<n> — stable tags use 0.2+ to stay
+      # collision-free).
       - name: Bundle .app and create DMG (self-verifying)
         run: |
           VERSION=""
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.1.${{ github.run_number }}"
           fi
           VERSION="$VERSION" scripts/make-dmg.sh
 
@@ -91,7 +102,9 @@ jobs:
   release:
     name: GitHub Release
     needs: dmg
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A new release on every commit to main (rolling, v0.1.<run
+    # number>) and on every v* tag (stable).
+    if: github.event_name == 'push'
     runs-on: macos-latest
     permissions:
       contents: write
@@ -104,9 +117,16 @@ jobs:
 
       - name: Create release with DMG + checksums
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v0.1.${{ github.run_number }}"
+          fi
+          gh release create "$tag" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "One Place ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+            --target "${GITHUB_SHA}" \
+            --title "One Place ${tag#v}" \
+            --generate-notes \
+            --latest
         env:
           GH_TOKEN: ${{ github.token }}
