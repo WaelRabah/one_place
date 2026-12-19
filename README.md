@@ -35,7 +35,43 @@ GitHub notifications + CI       ─┘
 - **Secrets stay in the OS keychain** — tokens never touch
   `config.toml` or the database.
 
-## Install & run
+## Install
+
+### With curl (macOS)
+
+**One command** — resolves the latest release on GitHub, checks
+its SHA-256, mounts the DMG and drops `One Place.app` into
+`/Applications`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/WaelRabah/one_place/main/install.sh | sh
+```
+
+The repository is currently **private**, so both the script and its
+GitHub API calls need a token — the `gh` CLI's works for both
+(harmless once the repo goes public):
+
+```sh
+curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+  https://raw.githubusercontent.com/WaelRabah/one_place/main/install.sh \
+  | GH_TOKEN="$(gh auth token)" sh
+```
+
+Pin a version with `ONE_PLACE_VERSION=v0.1.0`, or install somewhere
+else with `ONE_PLACE_DEST=~/Applications`. The DMG also carries an
+`/Applications` alias, so drag-installing from Finder works too.
+
+Releases are built by CI. **Every commit to `main` publishes a new
+rolling release** (`v0.1.<run number>`), and pushing a `v*` tag
+publishes a stable release (use `0.2.x` and up — the `0.1.x` line is
+reserved for rolling builds). Either way CI builds the release binary
+on a macOS runner, packages it as a compressed DMG
+(`scripts/make-dmg.sh` — see `docs/decisions/0006`) and publishes a
+GitHub Release with the DMG and a `SHASUMS256.txt`. The one-liner
+above always installs the newest release; pin with
+`ONE_PLACE_VERSION=v0.2.0` for a specific one.
+
+### From source
 
 Requires Rust stable (rustup) and, on Linux, `libdbus-1-dev`
 (keychain) plus Iced's system libraries.

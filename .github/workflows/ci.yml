@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Main-branch pushes queue (never cancel) so each commit gets its own
+# release and the newest commit's release is published last; superseded
+# pull-request runs are cancelled to save minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -38,3 +50,83 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      # `sh -n` parses without executing, so the macOS-only packaging
+      # and install scripts still get syntax-checked on Linux.
+      - name: Lint shell scripts
+        run: sh -n scripts/*.sh install.sh
+
+  dmg:
+    name: macOS DMG
+    needs: check
+    # Every push to main and every v* tag feed the release job below;
+    # pull_request builds are covered by `check`.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p one-place
+
+      # Release builds off a tag are stamped with the tag's version;
+      # every main-branch build is a rolling release stamped with the
+      # workflow run number (v0.1.<n> — stable tags use 0.2+ to stay
+      # collision-free).
+      - name: Bundle .app and create DMG (self-verifying)
+        run: |
+          VERSION=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.1.${{ github.run_number }}"
+          fi
+          VERSION="$VERSION" scripts/make-dmg.sh
+
+      - name: Checksums
+        run: cd dist && shasum -a 256 * > SHASUMS256.txt
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnePlace-macos-dmg
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: dmg
+    # A new release on every commit to main (rolling, v0.1.<run
+    # number>) and on every v* tag (stable).
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download DMG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OnePlace-macos-dmg
+          path: dist
+
+      - name: Create release with DMG + checksums
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v0.1.${{ github.run_number }}"
+          fi
+          gh release create "$tag" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "One Place ${tag#v}" \
+            --generate-notes \
+            --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
