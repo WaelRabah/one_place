@@ -605,12 +605,34 @@ pub fn save_cursor(tx: &Transaction, instance: &str, cursor: &Cursor) -> Result<
 
 /// Remove explicit tombstones.
 pub fn apply_removals(tx: &Transaction, removals: &[ItemKey]) -> Result<usize> {
+    apply_removals_scoped(tx, removals, None)
+}
+
+/// Remove explicit tombstones, optionally scoped to one stored folder:
+/// a row is only deleted when its stored `folder` equals `folder` (a
+/// `Some` scope never matches a `NULL` folder). `None` is the historical
+/// unscoped behavior — delete whatever folder the row is stored under.
+///
+/// Folder-scoped removals stop one folder's sweep from deleting a row
+/// another folder's sweep just upserted under a different folder (the
+/// graph-mail inbox→archive move in a single delta round).
+pub fn apply_removals_scoped(
+    tx: &Transaction,
+    removals: &[ItemKey],
+    folder: Option<&str>,
+) -> Result<usize> {
     let mut n = 0;
     for key in removals {
-        n += tx.execute(
-            "DELETE FROM items WHERE instance = ?1 AND native_id = ?2",
-            rusqlite::params![key.instance, key.native_id],
-        )?;
+        n += match folder {
+            Some(folder) => tx.execute(
+                "DELETE FROM items WHERE instance = ?1 AND native_id = ?2 AND folder = ?3",
+                rusqlite::params![key.instance, key.native_id, folder],
+            )?,
+            None => tx.execute(
+                "DELETE FROM items WHERE instance = ?1 AND native_id = ?2",
+                rusqlite::params![key.instance, key.native_id],
+            )?,
+        };
     }
     Ok(n)
 }
@@ -1406,6 +1428,45 @@ mod tests {
         let diff = store.with_tx(|tx| diff_item(tx, &i2)).expect("diff");
         assert!(diff.content_changed);
         assert!(diff.unread_flipped_to_read);
+    }
+
+    #[test]
+    fn folder_scoped_removal_only_deletes_matching_folder() {
+        let (_dir, store) = store();
+        let mut moved = item("work-mail", "m1", "just moved to archive");
+        moved.kind = EventKind::Mail;
+        moved.folder = Some("archive".into());
+        write(&store, &moved, 1);
+
+        // The inbox sweep's tombstone must not delete the archive row:
+        // this is the cross-folder move (archive upserts first, inbox
+        // removal lands second) that folder scoping exists for.
+        let n = store
+            .with_tx(|tx| {
+                apply_removals_scoped(tx, &[ItemKey::new("work-mail", "m1")], Some("inbox"))
+            })
+            .unwrap();
+        assert_eq!(n, 0, "inbox-scoped removal spares the archive row");
+        let row = store.get_item("work-mail", "m1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("archive"));
+
+        // A removal scoped to the stored folder deletes it...
+        let n = store
+            .with_tx(|tx| {
+                apply_removals_scoped(tx, &[ItemKey::new("work-mail", "m1")], Some("archive"))
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(store.get_item("work-mail", "m1").unwrap().is_none());
+
+        // ...and the unscoped path deletes whatever folder the row is
+        // stored under (historical behavior for other plugins).
+        write(&store, &moved, 1);
+        let n = store
+            .with_tx(|tx| apply_removals(tx, &[ItemKey::new("work-mail", "m1")]))
+            .unwrap();
+        assert_eq!(n, 1, "unscoped removal ignores the stored folder");
+        assert!(store.get_item("work-mail", "m1").unwrap().is_none());
     }
 
     #[test]

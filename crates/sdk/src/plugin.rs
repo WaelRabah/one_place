@@ -160,6 +160,11 @@ pub struct SyncBatch {
     pub items: Vec<Item>,
     /// Explicit deletions of items the provider no longer returns.
     pub removals: Vec<ItemKey>,
+    /// When `Some(folder)`, this batch's `removals` only delete stored
+    /// rows whose folder equals `folder` (see [`SyncBatch::with_removal_folder`]).
+    /// `None` keeps the historical unscoped behavior: a removal deletes
+    /// the row whatever folder it is stored under.
+    pub removal_folder: Option<String>,
     /// Commit together with this batch (incremental only).
     pub cursor: Option<Cursor>,
 }
@@ -197,8 +202,21 @@ impl SyncBatch {
             snapshot_id,
             items,
             removals,
+            removal_folder: None,
             cursor,
         })
+    }
+
+    /// Scope this batch's `removals` to rows stored under `folder`:
+    /// the ingestor only deletes a row when the stored row's folder
+    /// matches. Multi-folder plugins (graph-mail) sweep folders
+    /// sequentially, so a message that just moved folder A → B is
+    /// upserted by B's sweep and must not be deleted by A's later
+    /// `@removed` tombstone in the same round. Unscoped batches (the
+    /// default, [`SyncBatch::new`]) keep the historical behavior.
+    pub fn with_removal_folder(mut self, folder: impl Into<String>) -> Self {
+        self.removal_folder = Some(folder.into());
+        self
     }
 }
 
@@ -287,5 +305,14 @@ mod tests {
     #[test]
     fn snapshot_ids_are_unique_per_call() {
         assert_ne!(new_snapshot_id(), new_snapshot_id());
+    }
+
+    #[test]
+    fn removal_folder_defaults_unscoped_and_scopes_on_demand() {
+        let batch =
+            SyncBatch::new("gh", None, vec![], vec![ItemKey::new("gh", "1")], None).unwrap();
+        assert_eq!(batch.removal_folder, None, "unscoped by default");
+        let batch = batch.with_removal_folder("inbox");
+        assert_eq!(batch.removal_folder.as_deref(), Some("inbox"));
     }
 }

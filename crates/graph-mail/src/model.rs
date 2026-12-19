@@ -115,8 +115,10 @@ fn default_folder() -> String {
 pub const SCOPES: &str = "offline_access Mail.Read";
 
 /// One `/me/messages` entry (only the fields we mirror). Graph speaks
-/// camelCase; `receivedDateTime` is required so a wire mismatch fails
-/// loudly instead of silently defaulting.
+/// camelCase. `receivedDateTime` is optional: Graph can omit or null
+/// it, and the sent-time fallback in [`map_mail`] then stands in
+/// instead of the whole message failing to deserialize and being
+/// dropped.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawMessage {
@@ -127,7 +129,8 @@ pub struct RawMessage {
     pub body: Option<RawBody>,
     #[serde(default)]
     pub from: Option<RawRecipient>,
-    pub received_date_time: String,
+    #[serde(default)]
+    pub received_date_time: Option<String>,
     #[serde(default)]
     pub is_read: bool,
     #[serde(default)]
@@ -215,10 +218,13 @@ fn default_interval() -> u64 {
 }
 
 impl RawMessage {
-    /// Received time as our normalized timestamp.
+    /// Received time as our normalized timestamp; `None` when Graph
+    /// omitted/nulls it or it is unparseable — [`map_mail`] then falls
+    /// back to [`RawMessage::sent`].
     pub fn received(&self) -> Option<DateTime<Utc>> {
-        DateTime::parse_from_rfc3339(&self.received_date_time)
-            .ok()
+        self.received_date_time
+            .as_ref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.with_timezone(&Utc))
     }
 
@@ -325,7 +331,7 @@ mod tests {
                     address: Some(from.unwrap_or("dana@acme.io").into()),
                 }),
             }),
-            received_date_time: "2026-12-18T09:30:00Z".into(),
+            received_date_time: Some("2026-12-18T09:30:00Z".into()),
             is_read: read,
             web_link: Some(format!("https://outlook.office.com/webmail/{id}")),
             conversation_id: Some("conv-1".into()),
@@ -456,7 +462,7 @@ mod tests {
     #[test]
     fn sent_stands_in_when_received_unparseable() {
         let mut raw = mail("m6", Some("sent only"), None, true);
-        raw.received_date_time = String::new();
+        raw.received_date_time = Some(String::new());
         raw.sent_date_time = Some("2026-12-17T08:15:00Z".into());
         let item = map_mail("work-mail", "sentitems", &raw);
         assert_eq!(item.occurred_at.to_rfc3339(), "2026-12-17T08:15:00+00:00");
@@ -565,5 +571,43 @@ mod tests {
             Some("application/pdf")
         );
         assert_eq!(item.occurred_at.to_rfc3339(), "2026-12-18T09:30:00+00:00");
+    }
+
+    #[test]
+    fn omitted_received_date_time_falls_back_to_sent() {
+        // No receivedDateTime key at all: previously this failed the
+        // whole deserialize and the message was dropped, even though
+        // sentDateTime carries a usable timestamp.
+        let raw: RawMessage = serde_json::from_str(
+            r#"{
+                "id": "m8",
+                "subject": "no received stamp",
+                "sentDateTime": "2026-12-17T08:15:00Z",
+                "isRead": false
+            }"#,
+        )
+        .expect("payload without receivedDateTime must deserialize");
+        assert_eq!(raw.received_date_time, None);
+        let item = map_mail("work-mail", "sentitems", &raw);
+        assert_eq!(item.occurred_at.to_rfc3339(), "2026-12-17T08:15:00+00:00");
+        assert_eq!(item.thread_order, Some(item.occurred_at.timestamp_millis()));
+    }
+
+    #[test]
+    fn null_received_date_time_falls_back_to_sent() {
+        let raw: RawMessage = serde_json::from_str(
+            r#"{
+                "id": "m9",
+                "subject": "null received stamp",
+                "receivedDateTime": null,
+                "sentDateTime": "2026-12-17T09:45:00Z",
+                "isRead": true
+            }"#,
+        )
+        .expect("payload with null receivedDateTime must deserialize");
+        assert_eq!(raw.received_date_time, None);
+        let item = map_mail("work-mail", "inbox", &raw);
+        assert_eq!(item.occurred_at.to_rfc3339(), "2026-12-17T09:45:00+00:00");
+        assert_eq!(item.thread_order, Some(item.occurred_at.timestamp_millis()));
     }
 }

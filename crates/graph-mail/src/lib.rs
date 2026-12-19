@@ -728,8 +728,13 @@ async fn sweep_folder(
                 set_folder_delta_link(cursor, folder, &options.folder, link);
                 cursor.clone()
             });
+            // Removals are scoped to this folder: a message that just
+            // moved into another configured folder was upserted by that
+            // folder's sweep, and this folder's @removed must not delete
+            // it globally (folders sweep in config order).
             let batch = SyncBatch::new(ctx.instance.clone(), None, items, removals, committed)
-                .map_err(|e| PluginError::Config(e.to_string()))?;
+                .map_err(|e| PluginError::Config(e.to_string()))?
+                .with_removal_folder(folder);
             out.send(PluginOutput::Batch(batch)).await.ok();
         }
 
