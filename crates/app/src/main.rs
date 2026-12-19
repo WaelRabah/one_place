@@ -12,7 +12,7 @@
 
 mod theme;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use iced::animation::{Animation, Easing};
@@ -419,9 +419,17 @@ impl App {
                 .ok()
                 .filter(|thread| !thread.is_empty())
         });
-        self.detail_md = match &self.detail {
-            Some(thread) => markdown::parse(&thread[0].body_md).collect(),
-            None => Vec::new(),
+        // When the thread root can't be loaded (empty or error), fall back
+        // to the selected row's own body so the detail pane is not blank.
+        let fallback_body = if self.detail.is_none() {
+            self.selected_row().map(|row| row.body_md.clone())
+        } else {
+            None
+        };
+        self.detail_md = match (&self.detail, fallback_body) {
+            (Some(thread), _) => markdown::parse(&thread[0].body_md).collect(),
+            (None, Some(body)) => markdown::parse(&body).collect(),
+            (None, None) => Vec::new(),
         };
         // Replies render through the same markdown pipeline as the root.
         self.detail_reply_mds = match &self.detail {
@@ -465,6 +473,36 @@ impl App {
             },
             |_| Message::SettingsApplied,
         )
+    }
+
+    fn clear_active_source(&mut self) {
+        self.source = None;
+        self.folder_filter = None;
+        self.selected = 0;
+    }
+
+    /// Flip a source's enabled flag in config. Disabling the source
+    /// currently being viewed clears the selection first (like
+    /// removal): the store's explicit-instance bypass would otherwise
+    /// keep its history on screen in the unified view.
+    fn toggle_source_enabled(&mut self, instance: &str) {
+        let Some(source) = self.config.sources.get_mut(instance) else {
+            return;
+        };
+        source.enabled = !source.enabled;
+        let disabled = !source.enabled;
+        if disabled && self.source.as_deref() == Some(instance) {
+            self.clear_active_source();
+        }
+    }
+
+    /// Remove a source from config; removing the viewed source clears
+    /// the selection and folder scope just like disabling it does.
+    fn remove_source(&mut self, instance: &str) {
+        self.config.sources.remove(instance);
+        if self.source.as_deref() == Some(instance) {
+            self.clear_active_source();
+        }
     }
 
     /// The Add-source form, parsed. `Err` carries a user-facing reason.
@@ -838,16 +876,11 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             state.settings_open = !state.settings_open;
         }
         Message::SettingsToggleSource(instance) => {
-            if let Some(source) = state.config.sources.get_mut(&instance) {
-                source.enabled = !source.enabled;
-            }
+            state.toggle_source_enabled(&instance);
             return state.apply_config_changes();
         }
         Message::SettingsRemoveSource(instance) => {
-            state.config.sources.remove(&instance);
-            if state.source.as_deref() == Some(instance.as_str()) {
-                state.source = None;
-            }
+            state.remove_source(&instance);
             return state.apply_config_changes();
         }
         Message::SettingsPickPlugin(plugin) => {
@@ -913,6 +946,10 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             } else {
                 state.searching = true;
                 state.search_input.clear();
+                // Search spans all folders and has no folder predicate:
+                // drop any active folder chip so it does not stay
+                // highlighted while results come from everywhere.
+                state.folder_filter = None;
                 state.selected = 0;
                 state.reload();
                 return iced::widget::operation::focus(iced::widget::Id::new(SEARCH_INPUT_ID));
@@ -1629,6 +1666,26 @@ fn main_row(state: &App, t: Tokens) -> Element<'_, Message> {
         .into()
 }
 
+/// Folder chips for the rail: per-folder unread counts aggregated
+/// across the instances in scope, so two mail sources both syncing
+/// `inbox` render one chip (per_folder keys are "<instance>\0<folder>").
+fn merged_folder_chips(
+    source: Option<&str>,
+    per_folder: &BTreeMap<String, u64>,
+) -> Vec<(String, u64)> {
+    let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+    for (key, unread) in per_folder {
+        let Some((instance, folder)) = key.split_once('\0') else {
+            continue;
+        };
+        if source.is_some_and(|source| source != instance) {
+            continue;
+        }
+        *merged.entry(folder.to_owned()).or_insert(0) += *unread;
+    }
+    merged.into_iter().collect()
+}
+
 fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
     let src_row = |label: String,
                    dot: Color,
@@ -1803,25 +1860,12 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
         ));
 
     // Folder navigation appears only when some source reports folders:
-    // "All folders" plus each folder with its unread count. Counts are
-    // keyed "<instance>\0<folder>"; the rail shows the folders of the
-    // selected source (or all instances when "All sources" is picked).
-    let folder_chips: Vec<(String, u64)> = state
-        .counts
-        .per_folder
-        .iter()
-        .filter_map(|(key, unread)| {
-            let (instance, folder) = key.split_once('\0')?;
-            if state
-                .source
-                .as_deref()
-                .is_some_and(|source| source != instance)
-            {
-                return None;
-            }
-            Some((folder.to_owned(), *unread))
-        })
-        .collect();
+    // "All folders" plus each folder with its unread count. Per-folder
+    // counts are keyed "<instance>\0<folder>"; chips merge by folder name
+    // across the instances in scope (the selected source, or all
+    // instances when "All sources" is picked), matching how the store
+    // filters `i.folder` across instances.
+    let folder_chips = merged_folder_chips(state.source.as_deref(), &state.counts.per_folder);
     if !folder_chips.is_empty() {
         content = content
             .push(space::vertical().height(Length::Fixed(18.0)))
@@ -2529,7 +2573,79 @@ fn humanize_size(bytes: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{humanize_size, parse_options_fields};
+    use super::{humanize_size, parse_options_fields, App};
+    use crate::{AppService, Store, Supervisor};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // A minimal App over a hermetic temp-dir database — never
+    // `Store::open(None)`, which would hit (and migrate) the developer's
+    // live user DB. The TempDir handle is leaked on purpose so the
+    // SQLite file outlives the App for the duration of the test.
+    fn bare_app() -> App {
+        use one_place_core::config::{Config, SourceConfig};
+        let mut sources: BTreeMap<String, SourceConfig> = BTreeMap::new();
+        sources.insert(
+            "slack-acme".into(),
+            SourceConfig {
+                plugin: "slack".into(),
+                enabled: true,
+                options: Default::default(),
+            },
+        );
+        sources.insert(
+            "demo".into(),
+            SourceConfig {
+                plugin: "mock".into(),
+                enabled: false,
+                options: Default::default(),
+            },
+        );
+        let dir = Box::leak(Box::new(tempfile::TempDir::new().expect("temp dir")));
+        let store = Arc::new(
+            Store::open(Some(&dir.path().join("t.sqlite3"))).expect("open temp store"),
+        );
+        let (service, ingestor) = AppService::with_ingestor(Arc::clone(&store));
+        let service = Arc::new(service);
+        App {
+            app: Arc::clone(&service),
+            supervisor: Arc::new(Supervisor::new(
+                Arc::clone(&store),
+                Arc::clone(&service),
+                Arc::new(ingestor),
+            )),
+            config: Config {
+                sources,
+                ..Default::default()
+            },
+            rows: Vec::new(),
+            counts: Default::default(),
+            health: Vec::new(),
+            detail: None,
+            searching: false,
+            search_input: String::new(),
+            search_count: 0,
+            source: None,
+            kind_filter: None,
+            folder_filter: None,
+            unread_only: false,
+            selected: 0,
+            has_older: false,
+            detail_open: false,
+            detail_slide: super::Animation::new(false),
+            detail_md: Vec::new(),
+            detail_reply_mds: Vec::new(),
+            dark: false,
+            reduced_motion: false,
+            palette_open: false,
+            palette_input: String::new(),
+            palette_selected: 0,
+            settings_open: false,
+            settings_form: super::AddSourceForm::default(),
+            pending_auth: None,
+            error: None,
+        }
+    }
 
     #[test]
     fn options_fields_parse_types_and_skip_empties() {
@@ -2567,5 +2683,128 @@ mod tests {
         assert!(parse_options_fields("nope").is_err());
         assert!(parse_options_fields("=x").is_err());
         assert!(parse_options_fields("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_chips_merge_across_instances_by_folder_name() {
+        let per_folder = BTreeMap::from([
+            ("mail-a\0inbox".to_owned(), 2),
+            ("mail-b\0inbox".to_owned(), 3),
+            ("mail-b\0sentitems".to_owned(), 1),
+            ("malformed-key".to_owned(), 9),
+        ]);
+        assert_eq!(
+            super::merged_folder_chips(None, &per_folder),
+            vec![("inbox".to_owned(), 5), ("sentitems".to_owned(), 1)]
+        );
+        assert_eq!(
+            super::merged_folder_chips(Some("mail-a"), &per_folder),
+            vec![("inbox".to_owned(), 2)]
+        );
+        assert!(super::merged_folder_chips(Some("other"), &per_folder).is_empty());
+    }
+
+    #[test]
+    fn disabling_active_source_clears_selection() {
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
+        app.selected = 3;
+        app.toggle_source_enabled("slack-acme");
+        assert!(
+            !app.config.sources["slack-acme"].enabled,
+            "flag flipped off"
+        );
+        assert_eq!(app.source, None, "active source cleared on disable");
+        assert_eq!(
+            app.folder_filter, None,
+            "folder scope cleared alongside the disabled source"
+        );
+        assert_eq!(app.selected, 0);
+
+        // Disabling a different source leaves the selection alone, and
+        // re-enabling the active source keeps it selected.
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
+        app.toggle_source_enabled("demo"); // demo starts disabled -> enable
+        assert!(app.config.sources["demo"].enabled);
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.folder_filter.as_deref(), Some("inbox"));
+
+        // Removing the viewed source also clears its folder scope; removing
+        // another source keeps both.
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
+        app.selected = 2;
+        app.remove_source("slack-acme");
+        assert!(!app.config.sources.contains_key("slack-acme"));
+        assert_eq!(app.source, None, "active source cleared on removal");
+        assert_eq!(app.folder_filter, None, "folder scope cleared on removal");
+        assert_eq!(app.selected, 0);
+
+        let mut app = bare_app();
+        app.source = Some("slack-acme".into());
+        app.folder_filter = Some("inbox".into());
+        app.remove_source("demo");
+        assert!(!app.config.sources.contains_key("demo"));
+        assert_eq!(app.source.as_deref(), Some("slack-acme"));
+        assert_eq!(app.folder_filter.as_deref(), Some("inbox"));
+    }
+
+    #[test]
+    fn reload_detail_falls_back_to_selected_row_body() {
+        let mut app = bare_app();
+        let now = chrono::Utc::now();
+        app.rows.push(one_place_core::store::ItemRow {
+            instance: "mail-a".into(),
+            native_id: "m1".into(),
+            kind: super::EventKind::Mail,
+            actor: "sender@example.com".into(),
+            title_md: "Subject".into(),
+            body_md: "Hello **world**".into(),
+            url: None,
+            thread_id: None,
+            thread_order: None,
+            version: 1,
+            source_unread: true,
+            attention: false,
+            occurred_at: now,
+            first_seen_at: now,
+            read_below_version: 0,
+            dismissed_at: None,
+            folder: Some("inbox".into()),
+            recipients: Vec::new(),
+            attachments: Vec::new(),
+        });
+        app.detail_open = true;
+        app.selected = 0;
+        app.reload_detail();
+        assert!(
+            app.detail.is_none(),
+            "row is not in the store, so thread_for comes back empty"
+        );
+        assert!(
+            !app.detail_md.is_empty(),
+            "detail body falls back to the selected row's markdown"
+        );
+        assert!(app.detail_reply_mds.is_empty());
+    }
+
+    #[test]
+    fn opening_search_clears_folder_filter() {
+        let mut app = bare_app();
+        app.folder_filter = Some("inbox".into());
+        app.kind_filter = Some(super::EventKind::Mail);
+        app.selected = 4;
+        let _ = super::update(&mut app, super::Message::ToggleSearch);
+        assert!(app.searching);
+        assert_eq!(app.folder_filter, None, "search ignores folders");
+        assert_eq!(app.selected, 0);
+        assert!(
+            app.page_query().folder.is_none(),
+            "page query no longer carries the folder scope"
+        );
     }
 }
