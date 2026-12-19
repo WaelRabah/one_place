@@ -12,6 +12,7 @@
 
 mod theme;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use iced::animation::{Animation, Easing};
@@ -25,8 +26,9 @@ use iced::{Alignment, Color, Element, Font, Length, Padding, Subscription, Task,
 
 use one_place_core::app_service::{AppService, HostEvent};
 use one_place_core::config::{Config, SourceConfig};
-use one_place_core::store::{Counts, ItemRow, PageQuery, Store};
+use one_place_core::store::{Counts, ItemRow, Keyset, PageQuery, Store};
 use one_place_core::supervisor::Supervisor;
+use one_place_core::triage::TriageAction;
 use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
 
 use theme::Tokens;
@@ -91,6 +93,8 @@ enum Message {
     Host(HostEvent),
     SelectSource(Option<String>),
     ToggleKindFilter(EventKind),
+    SelectFolder(Option<String>),
+    LoadOlder,
     SelectItem(usize),
     MarkAllRead,
     Refresh,
@@ -177,13 +181,19 @@ struct App {
 
     source: Option<String>,
     kind_filter: Option<EventKind>,
+    /// Provider folder scope (mail navigation); `None` spans all folders.
+    folder_filter: Option<String>,
     unread_only: bool,
     selected: usize,
+    /// The loaded page came back full, so older rows may exist.
+    has_older: bool,
     detail_open: bool,
     /// Bool animation projected to a 0.0–1.0 slide factor.
     detail_slide: Animation<bool>,
     /// Parsed markdown of the detail root, rebuilt with `reload_detail`.
     detail_md: Vec<markdown::Item>,
+    /// Parsed markdown of each reply, parallel to `detail[1..]`.
+    detail_reply_mds: Vec<Vec<markdown::Item>>,
 
     dark: bool,
     reduced_motion: bool,
@@ -262,13 +272,16 @@ impl App {
             search_count: 0,
             source: None,
             kind_filter: None,
+            folder_filter: None,
             unread_only: false,
             selected: 0,
+            has_older: false,
             detail_open: false,
             detail_slide: Animation::new(false)
                 .duration(std::time::Duration::from_millis(220))
                 .easing(Easing::EaseOutCubic),
             detail_md: Vec::new(),
+            detail_reply_mds: Vec::new(),
             dark,
             reduced_motion,
             palette_open: false,
@@ -287,11 +300,45 @@ impl App {
         PageQuery {
             instance: self.source.clone(),
             kind: self.kind_filter,
+            folder: self.folder_filter.clone(),
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,
             before: None,
             limit: PAGE_SIZE,
+        }
+    }
+
+    /// Fetch the next keyset page after `last` and append it (deduped by
+    /// instance + native_id, defensively). Selection is untouched;
+    /// `has_older` tracks whether another page may exist.
+    fn load_older(&mut self) {
+        let Some(last) = self.rows.last().cloned() else {
+            self.has_older = false;
+            return;
+        };
+        let mut query = self.page_query();
+        query.before = Some(Keyset {
+            occurred_at: one_place_core::store::to_rfc3339(last.occurred_at),
+            instance: last.instance.clone(),
+            native_id: last.native_id.clone(),
+        });
+        match self.app.page(&query) {
+            Ok(page) => {
+                self.has_older = page.len() as u32 >= PAGE_SIZE;
+                let mut seen: HashSet<(String, String)> = self
+                    .rows
+                    .iter()
+                    .map(|r| (r.instance.clone(), r.native_id.clone()))
+                    .collect();
+                for row in page {
+                    if seen.insert((row.instance.clone(), row.native_id.clone())) {
+                        self.rows.push(row);
+                    }
+                }
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -328,6 +375,9 @@ impl App {
                         self.selected = rows.len().saturating_sub(1);
                     }
                     self.search_count = rows.len() as u64;
+                    // Search results are not keyset pages: never offer
+                    // Load older off them (nor carry a stale page flag).
+                    self.has_older = false;
                     self.rows = rows;
                     self.error = None;
                 }
@@ -339,6 +389,7 @@ impl App {
                     if self.selected >= rows.len() {
                         self.selected = rows.len().saturating_sub(1);
                     }
+                    self.has_older = rows.len() as u32 >= PAGE_SIZE;
                     self.rows = rows;
                     self.error = None;
                 }
@@ -359,6 +410,7 @@ impl App {
         if !self.detail_open {
             self.detail = None;
             self.detail_md = Vec::new();
+            self.detail_reply_mds = Vec::new();
             return;
         }
         self.detail = self.selected_row().and_then(|row| {
@@ -369,6 +421,15 @@ impl App {
         });
         self.detail_md = match &self.detail {
             Some(thread) => markdown::parse(&thread[0].body_md).collect(),
+            None => Vec::new(),
+        };
+        // Replies render through the same markdown pipeline as the root.
+        self.detail_reply_mds = match &self.detail {
+            Some(thread) => thread
+                .iter()
+                .skip(1)
+                .map(|reply| markdown::parse(&reply.body_md).collect())
+                .collect(),
             None => Vec::new(),
         };
     }
@@ -436,6 +497,10 @@ impl App {
 
     fn set_source(&mut self, source: Option<String>) {
         self.source = source;
+        // A folder chip is a mail scope tied to the previous source:
+        // switching source (rail or palette) must not leave an
+        // invisible folder filter producing an empty view.
+        self.folder_filter = None;
         self.selected = 0;
         self.reload();
     }
@@ -462,8 +527,13 @@ impl App {
         }
         if open {
             if let Some(row) = self.selected_row() {
-                let key = one_place_sdk::item::ItemKey::new(&row.instance, &row.native_id);
-                let _ = self.app.mark_read(&key);
+                // Opening a conversation marks the whole thread read, not
+                // just the row under the cursor.
+                let _ = self.app.triage_thread(
+                    &row.instance.clone(),
+                    &row.native_id.clone(),
+                    TriageAction::Read,
+                );
                 self.reload();
             }
         } else {
@@ -693,8 +763,26 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             } else {
                 Some(kind)
             };
+            // Folders are a mail scope: leaving the Mail kind (directly,
+            // or by toggling Mail off) clears any folder chip so the
+            // view can't go empty behind an invisible filter.
+            if state.kind_filter != Some(EventKind::Mail) {
+                state.folder_filter = None;
+            }
             state.selected = 0;
             state.reload();
+        }
+        Message::SelectFolder(folder) => {
+            state.folder_filter = folder;
+            // Folders are a mail scope: picking one implies the Mail kind.
+            if state.folder_filter.is_some() {
+                state.kind_filter = Some(EventKind::Mail);
+            }
+            state.selected = 0;
+            state.reload();
+        }
+        Message::LoadOlder => {
+            state.load_older();
         }
         Message::SelectItem(index) => {
             state.selected = index;
@@ -1714,6 +1802,52 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
             t,
         ));
 
+    // Folder navigation appears only when some source reports folders:
+    // "All folders" plus each folder with its unread count. Counts are
+    // keyed "<instance>\0<folder>"; the rail shows the folders of the
+    // selected source (or all instances when "All sources" is picked).
+    let folder_chips: Vec<(String, u64)> = state
+        .counts
+        .per_folder
+        .iter()
+        .filter_map(|(key, unread)| {
+            let (instance, folder) = key.split_once('\0')?;
+            if state
+                .source
+                .as_deref()
+                .is_some_and(|source| source != instance)
+            {
+                return None;
+            }
+            Some((folder.to_owned(), *unread))
+        })
+        .collect();
+    if !folder_chips.is_empty() {
+        content = content
+            .push(space::vertical().height(Length::Fixed(18.0)))
+            .push(micro_label("Folders", t))
+            .push(src_row(
+                "All folders".to_owned(),
+                t.panel,
+                Some(state.kind_unread("mail")),
+                None,
+                state.folder_filter.is_none(),
+                Message::SelectFolder(None),
+                t,
+            ));
+        for (folder, unread) in &folder_chips {
+            content = content.push(src_row(
+                folder.clone(),
+                t.panel,
+                Some(*unread),
+                None,
+                state.folder_filter.as_deref() == Some(folder.as_str()),
+                Message::SelectFolder(Some(folder.clone())),
+                t,
+            ));
+        }
+    }
+
     let content = content
         .spacing(2)
         .padding(Padding {
@@ -1749,6 +1883,27 @@ fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
         .map(|(index, item)| inbox_row(index, item, state.selected == index, t))
         .collect();
 
+    let mut list_rows = rows;
+    if state.has_older && !state.searching {
+        list_rows.push(
+            button(text("Load older ↓").size(12.5).color(t.dim))
+                .on_press(Message::LoadOlder)
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(move |_theme: &Theme, _status| button::Style {
+                    background: None,
+                    border: iced::Border {
+                        color: t.line,
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                    text_color: t.dim,
+                    ..Default::default()
+                })
+                .into(),
+        );
+    }
+
     let list = if state.rows.is_empty() {
         column![container(
             column![
@@ -1766,7 +1921,7 @@ fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
         )]
         .padding(24)
     } else {
-        column(rows)
+        column(list_rows)
             .spacing(0)
             .padding(Padding {
                 top: 4.0,
@@ -2033,6 +2188,59 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
         .into(),
     ];
 
+    // Mail meta: recipients and folder, from the normalized mail fields.
+    if !root.recipients.is_empty() {
+        rows.push(
+            text(format!("To: {}", root.recipients.join(", ")))
+                .size(12)
+                .color(t.dim)
+                .into(),
+        );
+    }
+    if let Some(folder) = &root.folder {
+        rows.push(
+            text(format!("Folder: {folder}"))
+                .size(12)
+                .color(t.faint)
+                .into(),
+        );
+    }
+    if !root.attachments.is_empty() {
+        let mut attachment_rows: Vec<Element<'_, Message>> = vec![micro_label("Attachments", t)];
+        for attachment in &root.attachments {
+            let mut label = format!("📎 {}", attachment.name);
+            if let Some(size) = attachment.size_bytes {
+                label.push_str(&format!(" ({})", humanize_size(size)));
+            }
+            if let Some(content_type) = &attachment.content_type {
+                if !content_type.is_empty() {
+                    label.push_str(&format!(" · {content_type}"));
+                }
+            }
+            attachment_rows.push(text(label).size(12.5).color(t.dim).into());
+        }
+        rows.push(
+            container(column(attachment_rows).spacing(3))
+                .padding(Padding {
+                    top: 10.0,
+                    right: 12.0,
+                    bottom: 10.0,
+                    left: 12.0,
+                })
+                .width(Length::Fill)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(t.card)),
+                    border: iced::Border {
+                        color: t.line,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        );
+    }
+
     // Root body, rendered as markdown (pre-parsed in `reload_detail` so
     // the element borrows UI state, not a local).
     let body_card = container(
@@ -2059,8 +2267,16 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
     });
     rows.push(body_card.into());
 
-    // Thread replies.
-    for reply_row in thread.iter().skip(1) {
+    // Thread replies, rendered as markdown like the root (plain-text
+    // fallback when the parsed reply is empty).
+    for (reply_index, reply_row) in thread.iter().skip(1).enumerate() {
+        let reply_md = state.detail_reply_mds.get(reply_index);
+        let body: Element<'_, Message> = match reply_md {
+            Some(items) if !items.is_empty() => {
+                markdown::view(items.iter(), current_theme(state)).map(Message::OpenUrl)
+            }
+            _ => text(reply_row.body_md.clone()).size(12.5).color(t.ink).into(),
+        };
         let reply_body = column![
             row![
                 text(reply_row.actor.clone()).size(12).font(Font {
@@ -2073,7 +2289,7 @@ fn detail_pane(state: &App, t: Tokens, width: f32) -> Element<'_, Message> {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text(reply_row.body_md.clone()).size(12.5).color(t.ink),
+            body,
         ]
         .spacing(2)
         .padding(Padding {
@@ -2298,9 +2514,22 @@ fn humanize_age(when: &chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
+/// Attachment size for display: bytes under 1 KB, then KB/MB with one
+/// decimal. Negative provider sizes (absent data) read as 0 B.
+fn humanize_size(bytes: i64) -> String {
+    let bytes = bytes.max(0);
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_options_fields;
+    use super::{humanize_size, parse_options_fields};
 
     #[test]
     fn options_fields_parse_types_and_skip_empties() {
@@ -2321,6 +2550,16 @@ mod tests {
             Some(45)
         );
         assert_eq!(table.len(), 4, "the empty pair is skipped");
+    }
+
+    #[test]
+    fn attachment_sizes_humanize() {
+        assert_eq!(humanize_size(0), "0 B");
+        assert_eq!(humanize_size(512), "512 B");
+        assert_eq!(humanize_size(1536), "1.5 KB");
+        assert_eq!(humanize_size(123_456), "120.6 KB");
+        assert_eq!(humanize_size(1_572_864), "1.5 MB");
+        assert_eq!(humanize_size(-9), "0 B");
     }
 
     #[test]
