@@ -523,9 +523,13 @@ pub fn apply_removals(tx: &Transaction, removals: &[ItemKey]) -> Result<usize> {
 }
 
 /// Remove explicit tombstones, optionally scoped to one stored folder:
-/// a row is only deleted when its stored `folder` equals `folder` (a
-/// `Some` scope never matches a `NULL` folder). `None` is the historical
-/// unscoped behavior — delete whatever folder the row is stored under.
+/// a row is only deleted when its stored `folder` equals `folder`, or
+/// when it is a `NULL`-folder row of the same instance. `NULL` means
+/// "unknown legacy folder" — pre-migration mail rows whose one-shot
+/// folder backfill never ran or failed — so a tombstone from the
+/// provider folder they actually belong to still deletes them. `None`
+/// is the historical unscoped behavior — delete whatever folder the row
+/// is stored under.
 ///
 /// Folder-scoped removals stop one folder's sweep from deleting a row
 /// another folder's sweep just upserted under a different folder (the
@@ -539,7 +543,8 @@ pub fn apply_removals_scoped(
     for key in removals {
         n += match folder {
             Some(folder) => tx.execute(
-                "DELETE FROM items WHERE instance = ?1 AND native_id = ?2 AND folder = ?3",
+                "DELETE FROM items WHERE instance = ?1 AND native_id = ?2 \
+                 AND (folder = ?3 OR folder IS NULL)",
                 rusqlite::params![key.instance, key.native_id, folder],
             )?,
             None => tx.execute(
@@ -1810,6 +1815,23 @@ mod tests {
         assert_eq!(n, 1);
         assert!(store.get_item("work-mail", "m1").unwrap().is_none());
 
+        // ...but the inbox-scoped removal spares a NULL-folder row on
+        // another instance: the scope only adopts NULL rows of the
+        // tombstone's own instance.
+        let mut stranger = item("home-mail", "m1", "not this instance");
+        stranger.kind = EventKind::Mail;
+        write(&store, &stranger, 1);
+        let n = store
+            .with_tx(|tx| {
+                apply_removals_scoped(tx, &[ItemKey::new("work-mail", "m1")], Some("inbox"))
+            })
+            .unwrap();
+        assert_eq!(
+            n, 0,
+            "scoped removal spares a NULL-folder row of another instance"
+        );
+        assert!(store.get_item("home-mail", "m1").unwrap().is_some());
+
         // ...and the unscoped path deletes whatever folder the row is
         // stored under (historical behavior for other plugins).
         write(&store, &moved, 1);
@@ -1818,6 +1840,55 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1, "unscoped removal ignores the stored folder");
         assert!(store.get_item("work-mail", "m1").unwrap().is_none());
+
+        // Unscoped removal also deletes a NULL-folder row.
+        let n = store
+            .with_tx(|tx| apply_removals(tx, &[ItemKey::new("home-mail", "m1")]))
+            .unwrap();
+        assert_eq!(n, 1, "unscoped removal deletes a NULL-folder row");
+        assert!(store.get_item("home-mail", "m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn folder_scoped_removal_deletes_null_folder_legacy_rows() {
+        // A legacy mail row whose one-shot folder backfill never ran or
+        // failed is stored with folder = NULL ("unknown folder"). The
+        // provider's tombstone for that row arrives through its folder's
+        // sweep, so a folder-scoped removal must still delete it —
+        // otherwise the row is undeletable and shows up in Mail forever.
+        let (_dir, store) = store();
+        let mut legacy = item("work-mail", "m1", "folder never backfilled");
+        legacy.kind = EventKind::Mail;
+        write(&store, &legacy, 1);
+        let mut archive = item("work-mail", "m2", "filed away");
+        archive.kind = EventKind::Mail;
+        archive.folder = Some("archive".into());
+        write(&store, &archive, 1);
+        let mut stranger = item("home-mail", "m1", "other instance");
+        stranger.kind = EventKind::Mail;
+        write(&store, &stranger, 1);
+
+        // The inbox sweep's tombstones for work-mail: the NULL-folder
+        // legacy row goes, the archive row stays (it is genuinely stored
+        // under another folder), and the other instance's NULL row is
+        // untouched — the NULL-folder match never leaks across instances.
+        let n = store
+            .with_tx(|tx| {
+                apply_removals_scoped(
+                    tx,
+                    &[
+                        ItemKey::new("work-mail", "m1"),
+                        ItemKey::new("work-mail", "m2"),
+                    ],
+                    Some("inbox"),
+                )
+            })
+            .unwrap();
+        assert_eq!(n, 1, "only the NULL-folder row of this instance is deleted");
+        assert!(store.get_item("work-mail", "m1").unwrap().is_none());
+        let row = store.get_item("work-mail", "m2").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("archive"));
+        assert!(store.get_item("home-mail", "m1").unwrap().is_some());
     }
 
     #[test]
