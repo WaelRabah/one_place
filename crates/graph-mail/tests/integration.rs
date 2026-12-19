@@ -35,6 +35,10 @@ struct FakeState {
     /// mid-flight (after an earlier folder committed) so the legacy
     /// cursor regression can prove the legacy link survives.
     fail_inbox_delta: AtomicBool,
+    /// Cross-folder move scenario: `m2` was moved inbox → archive, so
+    /// archive's delta upserts it and inbox's delta reports @removed
+    /// for it — all in one sweep round, archive ordered first.
+    moved_mail: AtomicBool,
 }
 
 fn mail(id: &str, subject: &str, read: bool, importance: &str) -> serde_json::Value {
@@ -216,6 +220,7 @@ impl FakeGraph {
         let latest_token = match folder {
             "inbox" => "A2",
             "sentitems" => "S2",
+            "archive" => "AR2",
             _ => return ("404 Not Found", "{}".into()),
         };
         if query.contains("deltaToken=latest") {
@@ -234,7 +239,42 @@ impl FakeGraph {
             return ("500 Internal Server Error", "{}".into());
         }
         match folder {
+            "archive" => {
+                if self.state.moved_mail.load(Ordering::SeqCst) {
+                    // m2 now lives in archive: Graph reports it as an
+                    // upsert on archive's delta (plus the inbox sweep's
+                    // @removed below) — the cross-folder move.
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [mail("m2", "URGENT: vendor breach", false, "high")],
+                            "@odata.deltaLink": link("AR3")
+                        })
+                        .to_string(),
+                    );
+                }
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "value": [],
+                        "@odata.deltaLink": link("AR2")
+                    })
+                    .to_string(),
+                )
+            }
             "inbox" => {
+                if self.state.moved_mail.load(Ordering::SeqCst) {
+                    return (
+                        "200 OK",
+                        serde_json::json!({
+                            "value": [
+                                { "id": "m2", "@removed": { "reason": "movedToFolder" } }
+                            ],
+                            "@odata.deltaLink": link("A5")
+                        })
+                        .to_string(),
+                    );
+                }
                 if self.state.new_mail.load(Ordering::SeqCst) {
                     let mut m4 = mail("m4", "quarterly numbers are in", false, "normal");
                     with_attachments(&mut m4, "m4");
@@ -337,6 +377,10 @@ impl FakeGraph {
                 })
                 .to_string(),
             ),
+            // Archive starts empty in the snapshot; the cross-folder
+            // move test seeds its m2 row directly and only exercises
+            // the delta sweeps.
+            "archive" => ("200 OK", serde_json::json!({ "value": [] }).to_string()),
             _ => ("404 Not Found", "{}".into()),
         }
     }
@@ -803,7 +847,10 @@ async fn multi_folder_snapshot_and_per_folder_delta_sweeps() {
             .expect("channel open");
         match output {
             PluginOutput::Batch(batch) => {
-                assert!(batch.snapshot_id.is_none(), "restart sweeps are incremental");
+                assert!(
+                    batch.snapshot_id.is_none(),
+                    "restart sweeps are incremental"
+                );
                 for item in &batch.items {
                     fresh.push((item.key.native_id.clone(), item.folder.clone()));
                 }
@@ -906,10 +953,7 @@ async fn legacy_cursor_migrates_and_new_folder_backfills_without_reconcile() {
     let mut migrated = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !migrated {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no migration batches"
-        );
+        assert!(std::time::Instant::now() < deadline, "no migration batches");
         let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
             .expect("output within timeout")
@@ -1140,4 +1184,124 @@ async fn legacy_link_survives_earlier_folder_commit_before_inbox_sweeps() {
         stored.get_str("delta_link").is_none(),
         "legacy key dropped only after the legacy folder committed"
     );
+}
+
+/// Regression (review): a message moved inbox → archive appears as an
+/// upsert on archive's delta and an `@removed` on inbox's delta in the
+/// same round. Folders are configured `[archive, inbox]`, so archive
+/// upserts `folder=archive` FIRST and inbox's tombstone lands second —
+/// it must not delete the just-moved row. The inbox removal is scoped
+/// to the inbox folder, and the stored row now lives in archive.
+#[tokio::test]
+async fn cross_folder_move_survives_later_folder_removal() {
+    let server = FakeGraph::spawn();
+    let state = Arc::clone(&server.state);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(&dir.path().join("t.sqlite3"))).unwrap();
+    let ingestor = Ingestor::new(Arc::new(store));
+
+    // Seed: m2 is in inbox (as the snapshot left it), both folders have
+    // delta links, so the run goes straight to delta sweeps.
+    let mut m2 = one_place_sdk::Item::new(
+        one_place_sdk::ItemKey::new("work-mail", "m2"),
+        one_place_sdk::EventKind::Mail,
+    );
+    m2.title = "URGENT: vendor breach".into();
+    m2.folder = Some("inbox".into());
+    m2.occurred_at = "2026-12-18T09:32:00Z".parse().unwrap();
+    ingestor
+        .handle(PluginOutput::Batch(
+            one_place_sdk::SyncBatch::new("work-mail", None, vec![m2], vec![], None).unwrap(),
+        ))
+        .unwrap();
+
+    let mut cursor = one_place_sdk::Cursor::new();
+    cursor.set(
+        "folders.archive.delta_link",
+        format!(
+            "{}/v1.0/me/mailFolders/archive/messages/delta?%24deltatoken=AR2",
+            server.base_url()
+        ),
+    );
+    cursor.set(
+        "folders.inbox.delta_link",
+        format!(
+            "{}/v1.0/me/mailFolders/inbox/messages/delta?%24deltatoken=A2",
+            server.base_url()
+        ),
+    );
+
+    // The move happens now; archive is ordered FIRST so its upsert
+    // commits before inbox's @removed tombstone is even fetched.
+    state.moved_mail.store(true, Ordering::SeqCst);
+
+    let (control_tx, control) = tokio::sync::mpsc::channel(32);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let plugin = Arc::new(GraphMailPlugin);
+    let task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            plugin
+                .run(
+                    context_with(
+                        &server,
+                        refresh_secrets(),
+                        cursor,
+                        Some(&["archive", "inbox"]),
+                    ),
+                    control,
+                    out_tx,
+                )
+                .await
+                .expect("plugin run ok")
+        })
+    };
+
+    // Both folder sweeps emit a batch (archive upsert, inbox removal);
+    // drain until both folders' cursors have advanced, applying every
+    // batch through the real ingestor in order.
+    let mut migrated = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !migrated {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no cross-folder sweep batches"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("output within timeout")
+            .expect("channel open");
+        match output {
+            PluginOutput::Batch(batch) => {
+                if let Some(c) = &batch.cursor {
+                    migrated = c
+                        .get_str("folders.archive.delta_link")
+                        .is_some_and(|l| l.contains("AR3"))
+                        && c.get_str("folders.inbox.delta_link")
+                            .is_some_and(|l| l.contains("A5"));
+                }
+                ingestor.handle(PluginOutput::Batch(batch)).unwrap();
+            }
+            PluginOutput::SnapshotDone { .. } => {
+                panic!("seeded links must delta-sweep, not snapshot")
+            }
+            PluginOutput::Status { .. } => continue,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    control_tx.send(ControlMsg::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task joins")
+        .expect("join ok");
+
+    // The moved message survived BOTH sweeps, under its new folder.
+    let row = ingestor
+        .store()
+        .get_item("work-mail", "m2")
+        .unwrap()
+        .expect("moved message must survive the inbox @removed");
+    assert_eq!(row.folder.as_deref(), Some("archive"));
 }

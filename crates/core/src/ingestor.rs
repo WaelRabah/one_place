@@ -24,8 +24,9 @@ use std::sync::Arc;
 use one_place_sdk::{PluginOutput, SyncState};
 
 use crate::store::{
-    advance_read_below, apply_removals, clear_snapshot_staging, delete_items_absent_from_snapshot,
-    diff_item, ensure_source, record_member, save_cursor, write_item, Error, Store,
+    advance_read_below, apply_removals_scoped, clear_snapshot_staging,
+    delete_items_absent_from_snapshot, diff_item, ensure_source, record_member, save_cursor,
+    write_item, Error, Store,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -123,8 +124,12 @@ impl Ingestor {
                 }
             }
             // Explicit tombstones apply immediately, in snapshot or
-            // incremental batches alike. They cascade triage rows.
-            report.deleted += apply_removals(tx, &batch.removals)?;
+            // incremental batches alike. They cascade triage rows. A
+            // batch-scoped folder (multi-folder plugins) confines the
+            // deletion to rows stored under that folder so one folder's
+            // sweep cannot delete a row another folder just upserted.
+            report.deleted +=
+                apply_removals_scoped(tx, &batch.removals, batch.removal_folder.as_deref())?;
             // Incremental batches commit their cursor with the items;
             // snapshot batches carry none (the cursor lands with the
             // SnapshotDone reconcile).
@@ -467,6 +472,78 @@ mod tests {
         assert_eq!(report.deleted, 1);
         assert!(report.inbox_changed);
         assert!(store.get_item("gh", "1").unwrap().is_none());
+    }
+
+    #[test]
+    fn folder_scoped_tombstone_spares_rows_stored_under_another_folder() {
+        let (_dir, ing) = setup();
+        let store = &ing.store;
+
+        // The message already moved: archive's sweep upserted it under
+        // folder=archive (this is the order that used to lose it).
+        let mut moved = item("work-mail", "m1", "moved mail");
+        moved.kind = EventKind::Mail;
+        moved.folder = Some("archive".into());
+        ing.handle(batch("work-mail", None, vec![moved], None))
+            .unwrap();
+
+        // Inbox's sweep then reports @removed for the same id. Scoped to
+        // inbox, the tombstone must not delete the archive row.
+        let report = ing
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "work-mail",
+                    None,
+                    vec![],
+                    vec![ItemKey::new("work-mail", "m1")],
+                    None,
+                )
+                .unwrap()
+                .with_removal_folder("inbox"),
+            ))
+            .unwrap();
+        assert_eq!(report.deleted, 0);
+        let row = store.get_item("work-mail", "m1").unwrap().unwrap();
+        assert_eq!(row.folder.as_deref(), Some("archive"));
+
+        // A removal scoped to the stored folder still deletes...
+        let report = ing
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "work-mail",
+                    None,
+                    vec![],
+                    vec![ItemKey::new("work-mail", "m1")],
+                    None,
+                )
+                .unwrap()
+                .with_removal_folder("archive"),
+            ))
+            .unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(store.get_item("work-mail", "m1").unwrap().is_none());
+
+        // ...and an unscoped removal (the default for every other
+        // plugin) still deletes regardless of the stored folder.
+        let mut moved = item("work-mail", "m1", "moved mail");
+        moved.kind = EventKind::Mail;
+        moved.folder = Some("archive".into());
+        ing.handle(batch("work-mail", None, vec![moved], None))
+            .unwrap();
+        let report = ing
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "work-mail",
+                    None,
+                    vec![],
+                    vec![ItemKey::new("work-mail", "m1")],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(report.deleted, 1, "unscoped removals keep deleting");
+        assert!(store.get_item("work-mail", "m1").unwrap().is_none());
     }
 
     fn staging_count(store: &Store, snapshot_id: &str) -> i64 {
