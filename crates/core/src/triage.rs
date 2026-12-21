@@ -37,6 +37,12 @@ impl Triage {
         self.store.mark_read(key)
     }
 
+    /// Mark a whole thread read atomically (root + replies, one store
+    /// transaction); see `Store::mark_thread_read`.
+    pub fn mark_thread_read(&self, key: &ItemKey) -> Result<()> {
+        self.store.mark_thread_read(key)
+    }
+
     pub fn mark_unread(&self, key: &ItemKey) -> Result<()> {
         self.store.mark_unread(key)
     }
@@ -81,8 +87,9 @@ impl Triage {
     }
 
     /// Nudge an unread count without error for the "is there anything
-    /// left" check the UI uses after key actions.
+    /// left" check the UI uses after key actions. `None` instance =
+    /// every instance (no allowlist: triage counts are global truths).
     pub fn unread_count(&self, instance: Option<&str>) -> Result<u64> {
-        Ok(self.store.counts(instance)?.unread)
+        Ok(self.store.counts(instance, &None)?.unread)
     }
 }

@@ -51,6 +51,10 @@ pub struct UiConfig {
     pub theme: Option<String>,
     /// Disable non-essential animation.
     pub reduced_motion: Option<bool>,
+    /// Show the left rail. Absent = show (first-run orientation);
+    /// toggled via Cmd+B / the Cmd+K palette and persisted like the
+    /// other ui prefs.
+    pub sidebar_open: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +168,10 @@ enabled = false
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.ui.theme.as_deref(), Some("dark"));
         assert!(config.ui.reduced_motion.unwrap());
+        assert_eq!(
+            config.ui.sidebar_open, None,
+            "pre-change configs without sidebar_open still load (key is optional on read)"
+        );
         assert_eq!(config.sources.len(), 2);
         let gl = &config.sources["gitlab-work"];
         assert!(gl.enabled, "enabled defaults to true");

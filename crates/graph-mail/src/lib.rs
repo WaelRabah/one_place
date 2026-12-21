@@ -1,6 +1,6 @@
 //! Microsoft Graph mail plugin (plan steps 14–15): OAuth 2.0 device-code
 //! login (delegated `Mail.Read`, refresh token in the keychain) and a
-//! delta-query sync of one mail folder.
+//! delta-query sync of one or more mail folders.
 //!
 //! Sync shape:
 //!
@@ -9,21 +9,32 @@
 //!    runs the device-code flow: the user gets a code + login URL via
 //!    [`AuthPrompt::DeviceCode`], the plugin polls the token endpoint
 //!    until the login lands, then stores the refresh token.
-//! 2. **First run (no `delta_link` cursor):** snapshot. Page through
+//! 2. **First run (no folder has a delta link):** snapshot across every
+//!    configured folder (`GraphOptions::folder_list`). Each folder pages
 //!    `/me/mailFolders/{folder}/messages` (`$top`, `@odata.nextLink`,
-//!    bounded by `max_backfill`) with every page staged under one
-//!    snapshot id, then request a fresh `@odata.deltaLink`
-//!    (`…/messages/delta?$deltaToken=latest`) and commit it with
-//!    `SnapshotDone`.
-//! 3. **Steady state:** GET the `@odata.deltaLink`, follow
+//!    bounded by `max_backfill` per folder) with every page staged under
+//!    ONE snapshot id; a fresh `@odata.deltaLink`
+//!    (`…/messages/delta?$deltaToken=latest`) is then requested per
+//!    folder, written to `folders.{folder}.delta_link`, and one
+//!    `SnapshotDone` carrying the same snapshot id reconciles and
+//!    commits the cursor.
+//! 3. **Steady state:** sweep each folder from its delta link, following
 //!    `@odata.nextLink` pages; entries map to updated items,
-//!    `{"@removed": …}` entries to explicit removals. The sweep ends
-//!    with a new `@odata.deltaLink`, committed with the final batch.
+//!    `{"@removed": …}` entries to explicit removals. Each folder's
+//!    sweep ends with a new `@odata.deltaLink` committed atomically with
+//!    its final batch. A folder without a link while other folders have
+//!    one (it was added after the first snapshot) gets an incremental
+//!    bounded backfill — no snapshot id, no reconcile, no deletions —
+//!    followed by its latest delta link.
 //!
 //! Read state mirrors the provider: `isRead: false` arrives unread
 //! locally, and reading stays local (read-only v1 — we never PATCH).
 //!
-//! Cursor (documented in the SDK): `{ "delta_link": string? }`.
+//! Cursor (documented in the SDK):
+//! `{ "folders": { "<folder>": { "delta_link": string? } } }`. A legacy
+//! top-level `{ "delta_link": string? }` from the single-folder plugin is
+//! used only for the legacy `folder` config and removed as soon as any
+//! per-folder link is written.
 
 pub mod html;
 pub mod model;
@@ -96,11 +107,16 @@ impl SourcePlugin for GraphMailPlugin {
         .ok();
 
         let mut cursor = ctx.cursor.clone();
-        if cursor.get_str("delta_link").is_none() {
-            snapshot(&ctx, &mut tokens, &options, &mut cursor, &out).await?;
+        let folders = options.folder_list();
+        let any_link = folders
+            .iter()
+            .any(|folder| delta_link_for(&cursor, folder, &options.folder).is_some());
+        if !any_link {
+            let snapshot_id =
+                snapshot_all_folders(&ctx, &mut tokens, &options, &mut cursor, &out).await?;
             out.send(PluginOutput::SnapshotDone {
                 instance: ctx.instance.clone(),
-                snapshot_id: new_snapshot_id(),
+                snapshot_id,
                 cursor: Some(cursor.clone()),
             })
             .await
@@ -423,13 +439,71 @@ async fn refresh_access(
     Ok(access_tokens(tokens))
 }
 
-/// The folder-scoped messages URL with select + paging.
-fn messages_url(options: &GraphOptions, top: usize) -> String {
+/// The folder-scoped messages URL with select + paging. The
+/// `$expand=attachments(...)` is load-bearing: Graph returns an empty
+/// `attachments` collection for a bare `$select` even when
+/// `hasAttachments` is selected, so without the expand the item's
+/// attachment metadata (§3 read-only mail reading) never arrives.
+fn messages_url(options: &GraphOptions, folder: &str, top: usize) -> String {
     format!(
-        "{}/v1.0/me/mailFolders/{}/messages?$select=id,subject,body,from,receivedDateTime,isRead,webLink,conversationId,importance&$top={top}&$orderby=receivedDateTime desc",
+        "{}/v1.0/me/mailFolders/{folder}/messages?$select=id,subject,body,from,receivedDateTime,isRead,webLink,conversationId,importance,toRecipients,ccRecipients,hasAttachments,sentDateTime&$expand=attachments($select=name,size,contentType,isInline)&$top={top}&$orderby=receivedDateTime desc",
         options.graph_base.trim_end_matches('/'),
-        options.folder
     )
+}
+
+/// Per-message attachments URL (delta fallback: delta follow-on pages
+/// come from Graph verbatim and may not carry our `$expand`, so when a
+/// delta entry says `hasAttachments` but carries no metadata we fetch
+/// it here — metadata only, never content).
+fn attachments_url(options: &GraphOptions, message_id: &str) -> String {
+    format!(
+        "{}/v1.0/me/messages/{message_id}/attachments?$select=name,size,contentType,isInline",
+        options.graph_base.trim_end_matches('/'),
+    )
+}
+
+/// The folder's delta endpoint anchored now: the returned link starts the
+/// next incremental sweep from this moment.
+fn delta_latest_url(options: &GraphOptions, folder: &str) -> String {
+    format!(
+        "{}/v1.0/me/mailFolders/{folder}/messages/delta?$deltaToken=latest",
+        options.graph_base.trim_end_matches('/'),
+    )
+}
+
+const LEGACY_DELTA_LINK: &str = "delta_link";
+
+fn folder_delta_path(folder: &str) -> String {
+    format!("folders.{folder}.delta_link")
+}
+
+/// The stored delta link for `folder`: its per-folder entry, else the
+/// legacy top-level `delta_link` while `folder` is the configured legacy
+/// `folder`.
+fn delta_link_for(cursor: &Cursor, folder: &str, legacy_folder: &str) -> Option<String> {
+    if let Some(link) = cursor.get_str(&folder_delta_path(folder)) {
+        return Some(link.to_owned());
+    }
+    if folder == legacy_folder {
+        return cursor.get_str(LEGACY_DELTA_LINK).map(str::to_owned);
+    }
+    None
+}
+
+/// Commit one folder's delta link into the cursor. The legacy
+/// top-level link is dropped ONLY when writing the legacy folder's own
+/// per-folder link (i.e. the folder `options.folder`): dropping it on
+/// any folder's write would lose the legacy folder's delta position if
+/// a link-less folder commits first (sweep order is config order) and
+/// the process then crashes/errors before the legacy folder sweeps —
+/// restart would find no legacy-folder link and skip every change
+/// since the legacy position. While the legacy link still exists,
+/// `delta_link_for` keeps serving it to the legacy folder.
+fn set_folder_delta_link(cursor: &mut Cursor, folder: &str, legacy_folder: &str, link: &str) {
+    cursor.set(&folder_delta_path(folder), link);
+    if folder == legacy_folder {
+        cursor.remove(LEGACY_DELTA_LINK);
+    }
 }
 
 /// Decrement the snapshot page cap as pages land.
@@ -437,17 +511,24 @@ fn page_cap(page_size: usize, remaining: usize) -> usize {
     page_size.min(remaining.max(1))
 }
 
-/// Initial snapshot: bounded backfill of the folder, then a fresh
-/// delta link for the incremental path.
-async fn snapshot(
+/// Bounded backfill of one folder, up to `max_backfill` items. When
+/// `snapshot_id` is `Some`, every page is staged under it (a full
+/// snapshot); `None` emits incremental batches with no snapshot id (a
+/// folder added after other folders already have delta links — no
+/// reconcile, so nothing is deleted). Returns the item count emitted.
+async fn backfill_folder(
     ctx: &PluginContext,
     tokens: &mut Tokens,
     options: &GraphOptions,
-    cursor: &mut Cursor,
+    folder: &str,
+    snapshot_id: Option<&str>,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
-) -> Result<(), PluginError> {
-    let snapshot_id = one_place_sdk::new_snapshot_id();
-    let mut url = messages_url(options, page_cap(options.page_size, options.max_backfill));
+) -> Result<usize, PluginError> {
+    let mut url = messages_url(
+        options,
+        folder,
+        page_cap(options.page_size, options.max_backfill),
+    );
     let mut fetched = 0usize;
 
     while fetched < options.max_backfill {
@@ -468,11 +549,11 @@ async fn snapshot(
         fetched += items.len();
         let mapped: Vec<_> = items
             .iter()
-            .map(|m| model::map_mail(&ctx.instance, m))
+            .map(|m| model::map_mail(&ctx.instance, folder, m))
             .collect();
         let batch = SyncBatch::new(
             ctx.instance.clone(),
-            Some(snapshot_id.clone()),
+            snapshot_id.map(str::to_owned),
             mapped,
             Vec::new(),
             None,
@@ -489,41 +570,123 @@ async fn snapshot(
             None => break,
         }
     }
-
-    // A delta link anchored *now*: the backfill above is already the
-    // state at this moment, so the next sweep only sees changes.
-    let delta_start = format!(
-        "{}/v1.0/me/mailFolders/{}/messages/delta?$deltaToken=latest",
-        options.graph_base.trim_end_matches('/'),
-        options.folder
-    );
-    let page = graph_get(ctx, options, tokens, &delta_start).await?;
-    let delta_link = page
-        .get("@odata.deltaLink")
-        .and_then(|l| l.as_str())
-        .ok_or_else(|| {
-            PluginError::Transport("delta?$deltaToken=latest returned no deltaLink".into())
-        })?
-        .to_owned();
-    cursor.set("delta_link", delta_link);
-    Ok(())
+    Ok(fetched)
 }
 
-/// One incremental sweep from the cursor's delta link. Updated mail
-/// maps to items; `@removed` entries map to explicit removals.
-async fn delta_sweep(
+/// Delta entries with `hasAttachments=true` but no attachment metadata
+/// (delta follow-on pages come from Graph verbatim and may not carry
+/// our `$expand`) get a per-message attachments GET, merged before
+/// mapping. The backfill path already expands inline and never needs
+/// this. A failed fallback leaves the item with no attachments rather
+/// than failing the sweep — attachment metadata is enrich-only, the
+/// delta position still commits.
+async fn enrich_delta_attachments(
+    ctx: &PluginContext,
+    tokens: &mut Tokens,
+    options: &GraphOptions,
+    raw: &mut model::RawMessage,
+) {
+    if !raw.has_attachments || !raw.attachments.is_empty() {
+        return;
+    }
+    let url = attachments_url(options, &raw.id);
+    match graph_get(ctx, options, tokens, &url).await {
+        Ok(page) => {
+            let fetched: Vec<model::RawAttachment> = page
+                .get("value")
+                .and_then(|v| v.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !fetched.is_empty() {
+                raw.attachments = fetched;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "graph-mail: attachments fallback for {} failed: {e}",
+                raw.id
+            );
+        }
+    }
+}
+
+/// The `$deltaToken=latest` link for one folder, anchored now: the
+/// backfill that precedes it is the state at this moment, so the next
+/// sweep only sees changes.
+async fn latest_delta_link(
+    ctx: &PluginContext,
+    tokens: &mut Tokens,
+    options: &GraphOptions,
+    folder: &str,
+) -> Result<String, PluginError> {
+    let page = graph_get(ctx, options, tokens, &delta_latest_url(options, folder)).await?;
+    page.get("@odata.deltaLink")
+        .and_then(|l| l.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            PluginError::Transport(format!(
+                "delta?$deltaToken=latest for {folder} returned no deltaLink"
+            ))
+        })
+}
+
+/// Full snapshot across every configured folder under ONE snapshot id:
+/// bounded backfill per folder, then a fresh delta link per folder in the
+/// cursor (`folders.{folder}.delta_link`; the legacy top-level link is
+/// removed). Returns the snapshot id so the caller's `SnapshotDone`
+/// matches the staged pages (the ingestor skips reconcile for a Done with
+/// no staging rows).
+async fn snapshot_all_folders(
     ctx: &PluginContext,
     tokens: &mut Tokens,
     options: &GraphOptions,
     cursor: &mut Cursor,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
-) -> Result<(), PluginError> {
-    let Some(mut url) = cursor.get_str("delta_link").map(str::to_owned) else {
-        // No cursor (fresh restart after a store wipe): the supervisor
-        // restart path snapshots instead; here, do it now.
-        return snapshot(ctx, tokens, options, cursor, out).await;
-    };
+) -> Result<String, PluginError> {
+    let snapshot_id = new_snapshot_id();
+    let mut staged = 0usize;
+    for folder in options.folder_list() {
+        staged += backfill_folder(ctx, tokens, options, &folder, Some(&snapshot_id), out).await?;
+        let link = latest_delta_link(ctx, tokens, options, &folder).await?;
+        set_folder_delta_link(cursor, &folder, &options.folder, &link);
+    }
+    if staged == 0 {
+        // An all-empty mailbox stages no snapshot members, so the
+        // ingestor's abandoned-snapshot guard ignores the SnapshotDone
+        // and would never save the cursor. Commit the delta links with an
+        // empty incremental batch instead (nothing to reconcile).
+        let batch = SyncBatch::new(
+            ctx.instance.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Some(cursor.clone()),
+        )
+        .map_err(|e| PluginError::Config(e.to_string()))?;
+        out.send(PluginOutput::Batch(batch)).await.ok();
+    }
+    Ok(snapshot_id)
+}
 
+/// One incremental sweep of `folder` starting at `start_link`. Updated
+/// mail maps to items; `@removed` entries map to explicit removals. The
+/// sweep's final page carries the next delta link, committed atomically
+/// with that batch's cursor so a crash mid-sweep just replays.
+async fn sweep_folder(
+    ctx: &PluginContext,
+    tokens: &mut Tokens,
+    options: &GraphOptions,
+    folder: &str,
+    start_link: &str,
+    cursor: &mut Cursor,
+    out: &tokio::sync::mpsc::Sender<PluginOutput>,
+) -> Result<(), PluginError> {
+    let mut url = start_link.to_owned();
     loop {
         let page = graph_get(ctx, options, tokens, &url).await?;
         let entries = page
@@ -541,9 +704,10 @@ async fn delta_sweep(
                 }
                 continue;
             }
-            if let Ok(raw) = serde_json::from_value::<RawMessage>(entry.clone()) {
-                if raw.received().is_some() {
-                    items.push(model::map_mail(&ctx.instance, &raw));
+            if let Ok(mut raw) = serde_json::from_value::<RawMessage>(entry.clone()) {
+                if raw.received().is_some() || raw.sent().is_some() {
+                    enrich_delta_attachments(ctx, tokens, options, &mut raw).await;
+                    items.push(model::map_mail(&ctx.instance, folder, &raw));
                 }
             }
         }
@@ -560,17 +724,12 @@ async fn delta_sweep(
             .map(str::to_owned);
 
         if !items.is_empty() || !removals.is_empty() || next_delta.is_some() {
-            if let Some(link) = &next_delta {
-                cursor.set("delta_link", link.clone());
-            }
-            let batch = SyncBatch::new(
-                ctx.instance.clone(),
-                None,
-                items,
-                removals,
-                next_delta.is_some().then(|| cursor.clone()),
-            )
-            .map_err(|e| PluginError::Config(e.to_string()))?;
+            let committed = next_delta.as_deref().map(|link| {
+                set_folder_delta_link(cursor, folder, &options.folder, link);
+                cursor.clone()
+            });
+            let batch = SyncBatch::new(ctx.instance.clone(), None, items, removals, committed)
+                .map_err(|e| PluginError::Config(e.to_string()))?;
             out.send(PluginOutput::Batch(batch)).await.ok();
         }
 
@@ -578,5 +737,186 @@ async fn delta_sweep(
             Some(next) => url = next,
             None => return Ok(()),
         }
+    }
+}
+
+/// Sync every configured folder sequentially.
+///
+/// When NO folder has a delta link this is a fresh start: one full
+/// snapshot across all folders under one snapshot id, followed by one
+/// `SnapshotDone` (reconcile + cursor commit). Otherwise each folder with
+/// a link runs `sweep_folder`. A folder without a link while others have
+/// one was added after the first snapshot: it gets an incremental bounded
+/// backfill (no snapshot id, so no reconcile and no deletions) followed
+/// by its latest delta link committed with an empty batch.
+async fn delta_sweep(
+    ctx: &PluginContext,
+    tokens: &mut Tokens,
+    options: &GraphOptions,
+    cursor: &mut Cursor,
+    out: &tokio::sync::mpsc::Sender<PluginOutput>,
+) -> Result<(), PluginError> {
+    let folders = options.folder_list();
+    let links: Vec<Option<String>> = folders
+        .iter()
+        .map(|folder| delta_link_for(cursor, folder, &options.folder))
+        .collect();
+
+    if links.iter().all(|link| link.is_none()) {
+        let snapshot_id = snapshot_all_folders(ctx, tokens, options, cursor, out).await?;
+        out.send(PluginOutput::SnapshotDone {
+            instance: ctx.instance.clone(),
+            snapshot_id,
+            cursor: Some(cursor.clone()),
+        })
+        .await
+        .ok();
+        return Ok(());
+    }
+
+    for (folder, link) in folders.iter().zip(links) {
+        match link {
+            Some(link) => {
+                sweep_folder(ctx, tokens, options, folder, &link, cursor, out).await?;
+            }
+            None => {
+                backfill_folder(ctx, tokens, options, folder, None, out).await?;
+                let link = latest_delta_link(ctx, tokens, options, folder).await?;
+                set_folder_delta_link(cursor, folder, &options.folder, &link);
+                let batch = SyncBatch::new(
+                    ctx.instance.clone(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(cursor.clone()),
+                )
+                .map_err(|e| PluginError::Config(e.to_string()))?;
+                out.send(PluginOutput::Batch(batch)).await.ok();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(folders: &[&str]) -> GraphOptions {
+        serde_json::from_value(serde_json::json!({
+            "tenant_id": "t-tenant",
+            "client_id": "c-client",
+            "graph_base": "https://graph.test",
+            "folders": folders,
+        }))
+        .expect("options parse")
+    }
+
+    #[test]
+    fn urls_are_folder_scoped() {
+        let options = options(&["inbox"]);
+        let messages = messages_url(&options, "sentitems", 7);
+        assert!(
+            messages
+                .starts_with("https://graph.test/v1.0/me/mailFolders/sentitems/messages?$select="),
+            "{messages}"
+        );
+        assert!(
+            messages.contains("$expand=attachments($select=name,size,contentType,isInline)"),
+            "backfill must request the expand — a bare $select returns empty \
+             attachments from real Graph: {messages}"
+        );
+        assert!(messages.ends_with("&$top=7&$orderby=receivedDateTime desc"));
+        assert_eq!(
+            delta_latest_url(&options, "sentitems"),
+            "https://graph.test/v1.0/me/mailFolders/sentitems/messages/delta?$deltaToken=latest"
+        );
+        assert_eq!(
+            attachments_url(&options, "m-42"),
+            "https://graph.test/v1.0/me/messages/m-42/attachments?$select=name,size,contentType,isInline"
+        );
+    }
+
+    #[test]
+    fn delta_link_for_reads_per_folder_then_legacy_for_legacy_folder() {
+        let mut cursor = Cursor::new();
+        cursor.set(LEGACY_DELTA_LINK, "legacy-inbox");
+
+        assert_eq!(
+            delta_link_for(&cursor, "inbox", "inbox").as_deref(),
+            Some("legacy-inbox"),
+            "legacy top-level link migrates for the legacy configured folder"
+        );
+        assert_eq!(
+            delta_link_for(&cursor, "sentitems", "inbox"),
+            None,
+            "other folders never borrow the legacy link"
+        );
+
+        cursor.set("folders.inbox.delta_link", "inbox-link");
+        assert_eq!(
+            delta_link_for(&cursor, "inbox", "inbox").as_deref(),
+            Some("inbox-link"),
+            "per-folder entry wins over the legacy link"
+        );
+    }
+
+    #[test]
+    fn set_folder_delta_link_writes_per_folder_and_drops_legacy() {
+        let mut cursor = Cursor::new();
+        cursor.set(LEGACY_DELTA_LINK, "legacy");
+        cursor.set("folders.sentitems.delta_link", "sent-link");
+
+        set_folder_delta_link(&mut cursor, "inbox", "inbox", "inbox-link");
+
+        assert_eq!(
+            cursor.get_str("folders.inbox.delta_link"),
+            Some("inbox-link")
+        );
+        assert_eq!(
+            cursor.get_str("folders.sentitems.delta_link"),
+            Some("sent-link")
+        );
+        assert!(
+            cursor.get("delta_link").is_none(),
+            "legacy top-level link removed when the legacy folder's link is written"
+        );
+    }
+
+    #[test]
+    fn set_folder_delta_link_for_other_folder_keeps_legacy_until_legacy_writes() {
+        let mut cursor = Cursor::new();
+        cursor.set(LEGACY_DELTA_LINK, "legacy-inbox");
+
+        // A link-less folder ordered BEFORE the legacy folder commits
+        // first. The legacy link must survive so a crash/error before
+        // the legacy folder's own commit cannot lose its position.
+        set_folder_delta_link(&mut cursor, "sentitems", "inbox", "sent-link");
+
+        assert_eq!(
+            cursor.get_str("folders.sentitems.delta_link"),
+            Some("sent-link")
+        );
+        assert_eq!(
+            cursor.get_str(LEGACY_DELTA_LINK),
+            Some("legacy-inbox"),
+            "legacy inbox position survives a non-legacy folder's commit"
+        );
+        assert_eq!(
+            delta_link_for(&cursor, "inbox", "inbox").as_deref(),
+            Some("legacy-inbox"),
+            "restart still resolves the legacy folder from the top-level link"
+        );
+
+        // Once the legacy folder itself commits, the top-level link goes.
+        set_folder_delta_link(&mut cursor, "inbox", "inbox", "inbox-link");
+        assert_eq!(
+            cursor.get_str("folders.inbox.delta_link"),
+            Some("inbox-link")
+        );
+        assert!(
+            cursor.get_str(LEGACY_DELTA_LINK).is_none(),
+            "legacy link dropped once the legacy folder has its own link"
+        );
     }
 }

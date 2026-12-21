@@ -31,7 +31,7 @@ pub mod secrets;
 
 pub use auth::{AuthPrompt, LoopbackConfig, Options, PluginContext};
 pub use cursor::Cursor;
-pub use item::{Body, EventKind, Item, ItemKey};
+pub use item::{Attachment, Body, EventKind, Item, ItemKey};
 pub use plugin::{
     new_snapshot_id, AuthAnswer, BatchError, Control, ControlMsg, Manifest, PluginError,
     PluginOutput, SourcePlugin, SourceStatus, SyncBatch, SyncState, MAX_BATCH_ITEMS,

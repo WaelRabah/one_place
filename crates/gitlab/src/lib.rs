@@ -2,14 +2,18 @@
 //!
 //! GitLab's `/api/v4/todos` is the reviewed-notification surface: one
 //! entry per open todo (mention, review request, build failure, …).
-//! Open todos map to items with `source_unread: true`; todos marked as
-//! done at GitLab simply disappear from later listings, so only the
-//! initial snapshot (which reconciles) trims them here. Steady-state
-//! polls are incremental pages; the cursor records the newest todo id
-//! seen. Auth is a Private-Token PAT stored in the OS keychain.
+//! Open todos map to items with `source_unread: true`. Every sync —
+//! initial and steady-state polls alike — pages the full open-todo set
+//! as a snapshot, so a todo marked done at GitLab reconciles away on
+//! the next poll (the ingestor deletes snapshot-absent items in the
+//! same transaction that commits the cursor). The cursor records the
+//! newest todo id seen. Issue/MR todos additionally read the target's
+//! `description` — never diffs or code — and degrade to the summary
+//! when that read fails. Auth is a Private-Token PAT in the keychain.
 
 pub mod model;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use one_place_sdk::auth::{AuthPrompt, PluginContext};
@@ -19,7 +23,7 @@ use one_place_sdk::{
     SyncBatch, SyncState,
 };
 
-use model::{GitLabOptions, RawTodo};
+use model::{GitLabOptions, RawTodo, TargetDescription};
 
 const MAX_PAGES: u32 = 10;
 const TOKEN_KEY: &str = "token";
@@ -88,23 +92,7 @@ impl SourcePlugin for GitlabPlugin {
         .await
         .ok();
 
-        let snapshot_id = new_snapshot_id();
-        sync_pages(
-            &ctx,
-            &options,
-            &token,
-            &mut cursor,
-            Some(&snapshot_id),
-            &out,
-        )
-        .await?;
-        out.send(PluginOutput::SnapshotDone {
-            instance: ctx.instance.clone(),
-            snapshot_id,
-            cursor: Some(cursor.clone()),
-        })
-        .await
-        .ok();
+        run_snapshot(&ctx, &options, &token, &mut cursor, &out).await?;
         out.send(PluginOutput::Status {
             instance: ctx.instance.clone(),
             status: one_place_sdk::SourceStatus::new(SyncState::Healthy),
@@ -113,14 +101,15 @@ impl SourcePlugin for GitlabPlugin {
         .ok();
 
         // --- Steady state: poll, refresh on demand. --------------------
+        // Each poll is a full snapshot run (see `run_snapshot`), so a
+        // todo completed at GitLab disappears from its listing and the
+        // host reconciles it away with the cursor commit.
         let poll = Duration::from_secs(options.poll_secs.max(30));
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(poll) => {
-                    if let Err(e) = sync_pages(
-                        &ctx, &options, &token, &mut cursor, None, &out,
-                    )
-                    .await
+                    if let Err(e) =
+                        run_snapshot(&ctx, &options, &token, &mut cursor, &out).await
                     {
                         report_error(&ctx, &out, &e).await;
                         if matches!(e, PluginError::Auth(_)) {
@@ -131,10 +120,8 @@ impl SourcePlugin for GitlabPlugin {
                 msg = control.recv() => {
                     match msg {
                         Some(ControlMsg::Refresh) => {
-                            if let Err(e) = sync_pages(
-                                &ctx, &options, &token, &mut cursor, None, &out,
-                            )
-                            .await
+                            if let Err(e) =
+                                run_snapshot(&ctx, &options, &token, &mut cursor, &out).await
                             {
                                 report_error(&ctx, &out, &e).await;
                                 if matches!(e, PluginError::Auth(_)) {
@@ -164,18 +151,29 @@ async fn report_error(
         .await;
 }
 
-/// Fetch todo pages; emit one batch per page. `snapshot` switches on the
-/// staging protocol for the run's pages.
-async fn sync_pages(
+/// One full snapshot run: page the open todos under a fresh snapshot
+/// id, fold in per-target descriptions, then commit with
+/// `SnapshotDone`. The host reconciles transactionally at that point —
+/// items the snapshot did not see (todos completed at GitLab) are
+/// deleted in the same transaction that writes the cursor, so a crash
+/// mid-run never loses the cursor or half-deletes the set.
+///
+/// Safety valve: if the listing is truncated (`MAX_PAGES` reached with
+/// a full page), nothing is committed — an incomplete snapshot would
+/// otherwise delete live todos beyond the cut. `SnapshotDone` is
+/// skipped entirely and the run fails so the next poll retries; the
+/// ingestor also ignores a `SnapshotDone` whose staging is empty.
+async fn run_snapshot(
     ctx: &PluginContext,
     options: &GitLabOptions,
     token: &str,
     cursor: &mut Cursor,
-    snapshot: Option<&str>,
     out: &tokio::sync::mpsc::Sender<PluginOutput>,
 ) -> Result<(), PluginError> {
+    let snapshot_id = new_snapshot_id();
+    let mut descriptions: HashMap<String, Option<String>> = HashMap::new();
     let mut page: u32 = 1;
-    while page <= MAX_PAGES {
+    loop {
         let url = format!(
             "{}/todos?per_page={}&page={}",
             options.api_base(),
@@ -218,9 +216,7 @@ async fn sync_pages(
             .json()
             .await
             .map_err(|e| PluginError::Transport(e.to_string()))?;
-        if body.is_empty() {
-            break;
-        }
+        let is_last_page = (body.len() as u32) < options.page_size.clamp(1, 100);
 
         // Record the newest todo id in the cursor (documented shape:
         // `gitlab`: { "last_event_id": ... }).
@@ -231,21 +227,21 @@ async fn sync_pages(
             }
         }
 
-        let items: Vec<one_place_sdk::item::Item> = body
-            .iter()
-            .map(|raw| model::map_todo(&ctx.instance, raw))
-            .collect();
-        let is_last_page = (body.len() as u32) < options.page_size;
+        let mut items = Vec::with_capacity(body.len());
+        for raw in &body {
+            let description = fetch_description(ctx, options, token, raw, &mut descriptions).await;
+            items.push(model::map_todo_with_description(
+                &ctx.instance,
+                raw,
+                description.as_deref(),
+            ));
+        }
         let batch = SyncBatch::new(
             ctx.instance.clone(),
-            snapshot.map(str::to_owned),
+            Some(snapshot_id.clone()),
             items,
             Vec::new(),
-            if is_last_page && snapshot.is_none() {
-                Some(cursor.clone())
-            } else {
-                None
-            },
+            None,
         )
         .map_err(|e| PluginError::Config(e.to_string()))?;
         out.send(PluginOutput::Batch(batch)).await.ok();
@@ -253,7 +249,70 @@ async fn sync_pages(
         if is_last_page {
             break;
         }
+        if page >= MAX_PAGES {
+            return Err(PluginError::Transport(format!(
+                "todos listing exceeded {MAX_PAGES} pages; skipping reconcile"
+            )));
+        }
         page += 1;
     }
+
+    out.send(PluginOutput::SnapshotDone {
+        instance: ctx.instance.clone(),
+        snapshot_id,
+        cursor: Some(cursor.clone()),
+    })
+    .await
+    .ok();
     Ok(())
+}
+
+/// Read one todo target's description (`GET
+/// /projects/:id/merge_requests/:iid` or `.../issues/:iid`), memoized
+/// per sync run so repeated todos on the same MR/issue cost one read.
+/// Every failure — transport, non-2xx, rate limit, malformed body,
+/// missing ids — degrades to `None`; the caller then falls back to
+/// the payload's embedded description or the bare summary. This is a
+/// read only: no diffs, file contents, or other code are ever fetched.
+async fn fetch_description(
+    ctx: &PluginContext,
+    options: &GitLabOptions,
+    token: &str,
+    raw: &RawTodo,
+    memo: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let path = model::target_description_path(raw)?;
+    if let Some(cached) = memo.get(&path) {
+        return cached.clone();
+    }
+    let result = fetch_description_uncached(ctx, options, token, &path).await;
+    memo.insert(path, result.clone());
+    result
+}
+
+async fn fetch_description_uncached(
+    ctx: &PluginContext,
+    options: &GitLabOptions,
+    token: &str,
+    path: &str,
+) -> Option<String> {
+    let url = format!("{}{path}", options.api_base());
+    let response = ctx
+        .http
+        .get(&url)
+        .header("PRIVATE-TOKEN", token)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        tracing::debug!(
+            instance = %ctx.instance,
+            path,
+            status = %response.status(),
+            "description read failed; degrading to summary"
+        );
+        return None;
+    }
+    let body: TargetDescription = response.json().await.ok()?;
+    body.description.filter(|d| !d.trim().is_empty())
 }
