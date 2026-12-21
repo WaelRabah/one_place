@@ -94,8 +94,11 @@ impl AppService {
 
     /// Conversation roll-ups, optionally restricted to one source
     /// instance: latest activity first, unread/attention counts per
-    /// conversation (dismissed items excluded). `enabled` is the unified-
-    /// view allowlist (ignored when `source` names a single instance).
+    /// conversation (dismissed items excluded). `enabled` is the
+    /// unified-view allowlist, same tri-state contract as `counts`
+    /// (`None` = all, `Some(list)` = those only, `Some([])` = nothing);
+    /// it composes with `source` — a non-allowlisted instance's
+    /// conversations never appear, even when named explicitly.
     pub fn conversations(
         &self,
         source: Option<&str>,
@@ -340,6 +343,12 @@ mod tests {
         );
         assert!(service
             .conversations(None, &Some(Vec::new()))
+            .unwrap()
+            .is_empty());
+        // Explicit source composes with the allowlist rather than
+        // bypassing it.
+        assert!(service
+            .conversations(Some("slack"), &Some(Vec::new()))
             .unwrap()
             .is_empty());
 

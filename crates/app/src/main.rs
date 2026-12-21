@@ -12,7 +12,7 @@
 
 mod theme;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use iced::futures::SinkExt;
@@ -24,9 +24,8 @@ use iced::{Alignment, Color, Element, Font, Length, Padding, Subscription, Task,
 
 use one_place_core::app_service::{AppService, HostEvent};
 use one_place_core::config::{Config, SourceConfig};
-use one_place_core::store::{Counts, ItemRow, Keyset, PageQuery, Store};
+use one_place_core::store::{ConversationSummary, Counts, ItemRow, Keyset, PageQuery, Store};
 use one_place_core::supervisor::Supervisor;
-use one_place_core::triage::TriageAction;
 use one_place_sdk::{AuthAnswer, AuthPrompt, EventKind, SyncState};
 
 use theme::Tokens;
@@ -93,9 +92,10 @@ enum Message {
     },
     Host(HostEvent),
     SelectSource(Option<String>),
+    SelectConversation(Option<String>),
+    LoadMore,
     ToggleKindFilter(EventKind),
     SelectFolder(Option<String>),
-    LoadOlder,
     SelectItem(usize),
     MarkAllRead,
     Refresh,
@@ -141,6 +141,7 @@ struct Command {
 #[derive(Debug, Clone)]
 enum CommandAction {
     SelectSource(Option<String>),
+    SelectConversation(Option<String>),
     ToggleKindFilter(EventKind),
     Refresh,
     MarkAllRead,
@@ -185,7 +186,18 @@ struct App {
     rows: Vec<ItemRow>,
     counts: Counts,
     health: Vec<(String, String, SyncState)>,
+    /// Conversation roll-ups for the active source (rail "Channels"
+    /// section). Empty for providers that set no conversation identity
+    /// (mock etc.) — the section then simply does not render.
+    conversations: Vec<ConversationSummary>,
     detail: Option<Vec<ItemRow>>,
+    /// Keyset cursor for the NEXT inbox page: `Some` only past the
+    /// first page, built from the last loaded row by [`keyset_of`].
+    /// Reset by every [`App::reload`]; `LoadMore` advances it.
+    next_before: Option<Keyset>,
+    /// True once a page came back short (< PAGE_SIZE): the inbox is
+    /// fully loaded and the "Load more" button hides.
+    exhausted: bool,
 
     /// Full-text search mode (FTS5 across title + body).
     searching: bool,
@@ -193,18 +205,21 @@ struct App {
     search_count: u64,
 
     source: Option<String>,
+    /// Active conversation filter (`conversation_id = ?` on the page
+    /// query); `None` = all conversations of the active source.
+    conversation: Option<String>,
     kind_filter: Option<EventKind>,
     /// Provider folder scope (mail navigation); `None` spans all folders.
     folder_filter: Option<String>,
     unread_only: bool,
     selected: usize,
-    /// The loaded page came back full, so older rows may exist.
-    has_older: bool,
     detail_open: bool,
     /// Parsed markdown of the detail root, rebuilt with `reload_detail`.
     detail_md: Vec<markdown::Item>,
-    /// Parsed markdown of each reply, parallel to `detail[1..]`.
-    detail_reply_mds: Vec<Vec<markdown::Item>>,
+    /// Parsed markdown of EVERY detail thread row, aligned by index
+    /// with `detail` (`detail_mds[0]` is the root's parse — kept in
+    /// sync with `detail_md`; replies render from here).
+    detail_mds: Vec<Vec<markdown::Item>>,
 
     dark: bool,
     reduced_motion: bool,
@@ -280,19 +295,22 @@ impl App {
             rows: Vec::new(),
             counts: Counts::default(),
             health: Vec::new(),
+            conversations: Vec::new(),
             detail: None,
+            next_before: None,
+            exhausted: false,
             searching: false,
             search_input: String::new(),
             search_count: 0,
             source: None,
+            conversation: None,
             kind_filter: None,
             folder_filter: None,
             unread_only: false,
             selected: 0,
-            has_older: false,
             detail_open: false,
             detail_md: Vec::new(),
-            detail_reply_mds: Vec::new(),
+            detail_mds: Vec::new(),
             dark,
             reduced_motion,
             sidebar_open,
@@ -308,13 +326,16 @@ impl App {
         app_ui
     }
 
+    /// The first-page query for the current filters. Load-more pages
+    /// pass `before: self.next_before` instead (see `load_more`).
     fn page_query(&self) -> PageQuery {
         PageQuery {
             instance: self.source.clone(),
             enabled_instances: self.enabled_instance_filter(),
             kind: self.kind_filter,
             folder: self.folder_filter.clone(),
-            conversation_id: None,
+            conversation_id: self.conversation.clone(),
+            ascending: false,
             unread_only: self.unread_only,
             attention_only: false,
             include_dismissed: false,
@@ -334,50 +355,19 @@ impl App {
             .collect()
     }
 
-    /// The unified-view allowlist handed to the store. Always `Some`:
-    /// the app means the filter, so `Some(vec![])` (every source
-    /// disabled, or none configured) correctly shows nothing instead
-    /// of the store's unfiltered `None` default. An explicit source
-    /// selection bypasses it in the store.
+    /// The enabled-instance allowlist handed to the store. Always
+    /// `Some`: the app means the filter, so `Some(vec![])` (every
+    /// source disabled, or none configured) correctly shows nothing
+    /// instead of the store's unfiltered `None` default. Composition
+    /// with an explicit source selection differs by query: `page` /
+    /// `counts` bypass the allowlist when an instance is named,
+    /// while `conversations` composes — a disabled source's channels
+    /// must never appear in the rail even when it is the active
+    /// source.
     fn enabled_instance_filter(&self) -> Option<Vec<String>> {
         Some(self.enabled_instance_names())
     }
 
-    /// Fetch the next keyset page after `last` and append it (deduped by
-    /// instance + native_id, defensively). Selection is untouched;
-    /// `has_older` tracks whether another page may exist.
-    fn load_older(&mut self) {
-        let Some(last) = self.rows.last().cloned() else {
-            self.has_older = false;
-            return;
-        };
-        let mut query = self.page_query();
-        query.before = Some(Keyset {
-            occurred_at: one_place_core::store::to_rfc3339(last.occurred_at),
-            instance: last.instance.clone(),
-            native_id: last.native_id.clone(),
-        });
-        match self.app.page(&query) {
-            Ok(page) => {
-                self.has_older = page.len() as u32 >= PAGE_SIZE;
-                let mut seen: HashSet<(String, String)> = self
-                    .rows
-                    .iter()
-                    .map(|r| (r.instance.clone(), r.native_id.clone()))
-                    .collect();
-                for row in page {
-                    if seen.insert((row.instance.clone(), row.native_id.clone())) {
-                        self.rows.push(row);
-                    }
-                }
-                self.error = None;
-            }
-            Err(e) => self.error = Some(e.to_string()),
-        }
-    }
-
-    /// Re-query everything the UI shows. Cheap, indexed, and the single
-    /// source of truth for view state.
     /// Persist ui preferences (theme, motion) into the config file so
     /// they survive restarts. Best effort: a read-only config path just
     /// logs.
@@ -402,7 +392,13 @@ impl App {
         }
     }
 
+    /// Re-query everything the UI shows. Cheap, indexed, and the single
+    /// source of truth for view state.
     fn reload(&mut self) {
+        // Every reload goes back to the first page: paging resets and
+        // the keyset cursor is recomputed from the fresh page below.
+        self.next_before = None;
+        self.exhausted = false;
         if self.searching && !self.search_input.trim().is_empty() {
             // The store filters disabled instances in SQL, before the
             // limit — no post-filtering that could starve results.
@@ -416,21 +412,22 @@ impl App {
                         self.selected = rows.len().saturating_sub(1);
                     }
                     self.search_count = rows.len() as u64;
-                    // Search results are not keyset pages: never offer
-                    // Load older off them (nor carry a stale page flag).
-                    self.has_older = false;
                     self.rows = rows;
                     self.error = None;
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
+            // Search results are not keyset-paged; never offer Load more
+            // over them (the view also gates on `!searching`).
+            self.exhausted = true;
         } else {
             match self.app.page(&self.page_query()) {
                 Ok(rows) => {
+                    self.exhausted = (rows.len() as u32) < PAGE_SIZE;
+                    self.next_before = rows.last().map(keyset_of);
                     if self.selected >= rows.len() {
                         self.selected = rows.len().saturating_sub(1);
                     }
-                    self.has_older = rows.len() as u32 >= PAGE_SIZE;
                     self.rows = rows;
                     self.error = None;
                 }
@@ -446,15 +443,83 @@ impl App {
         if let Ok(health) = self.app.source_health() {
             self.health = health;
         }
+        // Rail "Channels": roll-ups for the ACTIVE source (None = all
+        // enabled sources). The enabled allowlist composes with the
+        // source selection in the store, so a disabled source's
+        // conversations never leak into the unified rail (selecting
+        // one would open an empty inbox). Providers without
+        // conversation identity keep this empty, so the section never
+        // renders for them.
+        self.conversations = self
+            .app
+            .conversations(self.source.as_deref(), &self.enabled_instance_filter())
+            .unwrap_or_default();
         self.reload_detail();
         self.sync_config_toggle_state();
+    }
+
+    /// Fetch the next keyset page and append it (deduped by
+    /// `(instance, native_id)`) without disturbing the selection or
+    /// the open detail — the user keeps reading where they were.
+    fn load_more(&mut self) {
+        if self.exhausted || self.searching {
+            return;
+        }
+        let Some(last) = self.rows.last().cloned() else {
+            self.exhausted = true;
+            return;
+        };
+        // Advance the cursor from the tail we actually hold; the store
+        // returns rows strictly after it in inbox order.
+        let before = keyset_of(&last);
+        self.next_before = Some(before.clone());
+        let mut query = self.page_query();
+        query.before = Some(before);
+        match self.app.page(&query) {
+            Ok(mut page) => {
+                if (page.len() as u32) < PAGE_SIZE {
+                    self.exhausted = true;
+                }
+                let mut known: std::collections::HashSet<(String, String)> = self
+                    .rows
+                    .iter()
+                    .map(|r| (r.instance.clone(), r.native_id.clone()))
+                    .collect();
+                let before_len = self.rows.len();
+                for row in page.drain(..) {
+                    let key = (row.instance.clone(), row.native_id.clone());
+                    if known.insert(key) {
+                        self.rows.push(row);
+                    }
+                }
+                // Dedupe can only shrink the page; if nothing survived
+                // and the store still says there is more, keep going
+                // from the new tail rather than offering a dead button.
+                if self.rows.len() == before_len && !self.exhausted {
+                    if let Some(tail) = self.rows.last() {
+                        let cursor = keyset_of(tail);
+                        if Some(&cursor) != self.next_before.as_ref() {
+                            self.next_before = Some(cursor);
+                        } else {
+                            self.exhausted = true;
+                        }
+                    } else {
+                        self.exhausted = true;
+                    }
+                } else if let Some(tail) = self.rows.last() {
+                    self.next_before = Some(keyset_of(tail));
+                }
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
 
     fn reload_detail(&mut self) {
         if !self.detail_open {
             self.detail = None;
             self.detail_md = Vec::new();
-            self.detail_reply_mds = Vec::new();
+            self.detail_mds = Vec::new();
             return;
         }
         self.detail = self.selected_row().and_then(|row| {
@@ -463,19 +528,27 @@ impl App {
                 .ok()
                 .filter(|thread| !thread.is_empty())
         });
-        self.detail_md = match &self.detail {
-            Some(thread) => markdown::parse(&thread[0].body_md).collect(),
-            None => Vec::new(),
-        };
-        // Replies render through the same markdown pipeline as the root.
-        self.detail_reply_mds = match &self.detail {
+        // Parse EVERY thread row (root + replies), aligned by index
+        // with `detail`; replies render from `detail_mds` as markdown.
+        self.detail_mds = match &self.detail {
             Some(thread) => thread
                 .iter()
-                .skip(1)
-                .map(|reply| markdown::parse(&reply.body_md).collect())
+                .map(|row| markdown::parse(&row.body_md).collect())
                 .collect(),
             None => Vec::new(),
         };
+        self.detail_md = self.detail_mds.first().cloned().unwrap_or_default();
+        // Fallback: when the thread reload came up empty (error or
+        // missing row), `reader_view` still renders the selected row —
+        // parse THAT row's body into `detail_md` here (the pane borrows
+        // UI state, so the parse cannot live in the view) instead of
+        // leaving the cleared empty parse, which rendered a blank card.
+        if self.detail.is_none() {
+            if let Some(row) = self.selected_row() {
+                let body_md = row.body_md.clone();
+                self.detail_md = markdown::parse(&body_md).collect();
+            }
+        }
     }
 
     fn selected_row(&self) -> Option<&ItemRow> {
@@ -517,6 +590,7 @@ impl App {
     fn clear_active_source(&mut self) {
         self.source = None;
         self.folder_filter = None;
+        self.conversation = None;
         self.selected = 0;
     }
 
@@ -574,9 +648,21 @@ impl App {
 
     fn set_source(&mut self, source: Option<String>) {
         self.source = source;
-        // A folder chip is a mail scope tied to the previous source:
-        // switching source (rail or palette) must not leave an
-        // invisible folder filter producing an empty view.
+        // Folder and conversation scopes are tied to the previous source:
+        // switching source (rail or palette) must not leave an invisible
+        // filter producing an empty view.
+        self.folder_filter = None;
+        self.conversation = None;
+        self.selected = 0;
+        self.reload();
+    }
+
+    /// Jump to one conversation of the active source (or back to all
+    /// conversations with `None`): reset selection + paging, reload.
+    fn set_conversation(&mut self, conversation: Option<String>) {
+        self.conversation = conversation;
+        // A conversation spans the active source; a mail folder scope
+        // from before must not hide its items.
         self.folder_filter = None;
         self.selected = 0;
         self.reload();
@@ -601,13 +687,13 @@ impl App {
         self.detail_open = open;
         if open {
             if let Some(row) = self.selected_row() {
-                // Opening a conversation marks the whole thread read, not
-                // just the row under the cursor.
-                let _ = self.app.triage_thread(
-                    &row.instance.clone(),
-                    &row.native_id.clone(),
-                    TriageAction::Read,
-                );
+                let key = one_place_sdk::item::ItemKey::new(&row.instance, &row.native_id);
+                // Opening marks the WHOLE thread read atomically
+                // (root + replies, socket parent included); single-item
+                // mark_read is the fallback if that ever errors.
+                if self.app.mark_thread_read(&key).is_err() {
+                    let _ = self.app.mark_read(&key);
+                }
                 self.reload();
             }
         } else {
@@ -650,6 +736,10 @@ impl App {
             Command {
                 label: "Go to all sources".into(),
                 action: CommandAction::SelectSource(None),
+            },
+            Command {
+                label: "Go to all conversations".into(),
+                action: CommandAction::SelectConversation(None),
             },
             Command {
                 label: if self.sidebar_open {
@@ -734,6 +824,16 @@ impl App {
             commands.push(Command {
                 label: format!("{verb} {instance}"),
                 action: CommandAction::ToggleSourceEnabled(instance),
+            });
+        }
+        // One jump command per conversation of the active source —
+        // cheap because the roll-ups are already loaded for the rail.
+        for conversation in &self.conversations {
+            commands.push(Command {
+                label: format!("Go to {}", conversation.label),
+                action: CommandAction::SelectConversation(Some(
+                    conversation.conversation_id.clone(),
+                )),
             });
         }
         for (kind, label) in [
@@ -872,6 +972,13 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             state.palette_close_helper();
             state.set_source(source);
         }
+        Message::SelectConversation(conversation) => {
+            state.palette_close_helper();
+            state.set_conversation(conversation);
+        }
+        Message::LoadMore => {
+            state.load_more();
+        }
         Message::ToggleKindFilter(kind) => {
             state.kind_filter = if state.kind_filter == Some(kind) {
                 None
@@ -889,15 +996,14 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::SelectFolder(folder) => {
             state.folder_filter = folder;
-            // Folders are a mail scope: picking one implies the Mail kind.
+            // Folders are a mail scope: picking one implies the Mail kind
+            // and clears any conversation filter from another scope.
             if state.folder_filter.is_some() {
                 state.kind_filter = Some(EventKind::Mail);
+                state.conversation = None;
             }
             state.selected = 0;
             state.reload();
-        }
-        Message::LoadOlder => {
-            state.load_older();
         }
         Message::SelectItem(index) => {
             state.selected = index;
@@ -1044,6 +1150,15 @@ fn update(state: &mut App, message: Message) -> Task<Message> {
             } else {
                 state.searching = true;
                 state.search_input.clear();
+                // Search ignores the conversation filter (FTS across
+                // the whole enabled corpus), so opening it must clear
+                // the filter like any other filter change — otherwise
+                // the rail keeps highlighting a channel the results
+                // ignore. Paging/selection reset mirrors
+                // `set_conversation`/`set_source`.
+                state.conversation = None;
+                state.next_before = None;
+                state.exhausted = false;
                 state.selected = 0;
                 state.reload();
                 return iced::widget::operation::focus(iced::widget::Id::new(SEARCH_INPUT_ID));
@@ -1182,6 +1297,7 @@ impl CommandAction {
     fn into_message(self) -> Message {
         match self {
             Self::SelectSource(source) => Message::SelectSource(source),
+            Self::SelectConversation(conversation) => Message::SelectConversation(conversation),
             Self::ToggleKindFilter(kind) => Message::ToggleKindFilter(kind),
             Self::Refresh => Message::Refresh,
             Self::MarkAllRead => Message::MarkAllRead,
@@ -2088,6 +2204,45 @@ fn rail(state: &App, t: Tokens) -> Element<'_, Message> {
         }
     }
 
+    // Channels: conversations of the active source. Only renders when
+    // the provider populates conversation identity — mock/other
+    // plugins keep exactly today's rail.
+    if !state.conversations.is_empty() {
+        content = content
+            .push(space::vertical().height(Length::Fixed(18.0)))
+            .push(micro_label("Channels", t))
+            .push(src_row(
+                "All conversations".to_owned(),
+                t.ink,
+                None,
+                None,
+                state.conversation.is_none(),
+                Message::SelectConversation(None),
+                t,
+            ));
+        for summary in &state.conversations {
+            // Badge: the row helper already renders the count (accent
+            // when nonzero), so the label stays plain. Attention
+            // (mention/review) outranks the plain unread total — both
+            // cannot show in one glyph, and the accent count is the
+            // thing that needs you.
+            let badge = if summary.attention > 0 {
+                summary.attention
+            } else {
+                summary.unread
+            };
+            content = content.push(src_row(
+                summary.label.clone(),
+                t.ink,
+                Some(badge.max(0) as u64),
+                None,
+                state.conversation.as_deref() == Some(summary.conversation_id.as_str()),
+                Message::SelectConversation(Some(summary.conversation_id.clone())),
+                t,
+            ));
+        }
+    }
+
     content = content
         .push(space::vertical().height(Length::Fixed(18.0)))
         .push(micro_label("View", t))
@@ -2129,19 +2284,20 @@ fn micro_label(label: impl Into<String>, t: Tokens) -> Element<'static, Message>
 }
 
 fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
-    let rows: Vec<Element<'_, Message>> = state
+    let mut rows: Vec<Element<'_, Message>> = state
         .rows
         .iter()
         .enumerate()
         .map(|(index, item)| inbox_row(index, item, state.selected == index, t))
         .collect();
 
-    let mut list_rows = rows;
-    if state.has_older && !state.searching {
-        list_rows.push(
-            button(text("Load older ↓").size(12.5).color(t.dim))
-                .on_press(Message::LoadOlder)
-                .padding([8, 12])
+    // Keyset paging: offer the next page at the bottom of the list.
+    // Hidden while searching (search is not paged) and once exhausted.
+    if !state.exhausted && !state.rows.is_empty() && !state.searching {
+        rows.push(
+            button(text("Load more").size(12.5).color(t.dim))
+                .on_press(Message::LoadMore)
+                .padding([8, 14])
                 .width(Length::Fill)
                 .style(move |_theme: &Theme, _status| button::Style {
                     background: None,
@@ -2174,7 +2330,7 @@ fn inbox_pane(state: &App, t: Tokens) -> Element<'_, Message> {
         )]
         .padding(24)
     } else {
-        column(list_rows)
+        column(rows)
             .spacing(0)
             .padding(Padding {
                 top: 4.0,
@@ -2335,18 +2491,47 @@ fn inbox_row(index: usize, item: &ItemRow, selected: bool, t: Tokens) -> Element
     .align_y(Alignment::Center);
 
     let snippet: String = snippet_of(item);
-    let meta = row![
+    // Conversation context when the provider supplies it, else the
+    // instance name (today's behaviour for mock/other plugins).
+    let context = item
+        .context_label
+        .clone()
+        .unwrap_or_else(|| item.instance.clone());
+    let mut meta = row![
         text(item.actor.clone()).size(13).font(Font {
             weight: iced::font::Weight::Bold,
             ..Font::DEFAULT
         }),
-        text(&item.instance).size(11).color(t.faint),
+        text(context).size(11).color(t.faint),
         text(humanize_age(&item.occurred_at))
             .size(11)
             .color(t.faint),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    // Replies (thread_id set, and not the thread root itself) get a
+    // small marker so a flat inbox page reads as a thread.
+    if item
+        .thread_id
+        .as_deref()
+        .is_some_and(|tid| tid != item.native_id)
+    {
+        meta = meta.push(text("↳ thread").size(11).color(t.faint));
+    }
+    // Attachment chip: providers (Slack) append 📎 to the body.
+    if item.body_md.contains('📎') {
+        meta = meta.push(container(text("📎").size(10)).padding([1, 6]).style(
+            move |_theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(t.accent_soft)),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+    }
+    let meta: Element<'_, Message> = meta.into();
 
     let text_col = column![meta, head_row, text(snippet).size(12.5).color(t.dim)]
         .spacing(1)
@@ -2468,9 +2653,15 @@ fn reader_view(state: &App, t: Tokens) -> Element<'_, Message> {
 
     let root = &thread[0];
     let kind_label = root.kind.label();
+    // Conversation context in the header when the provider has one;
+    // otherwise the instance name, exactly as before.
+    let header_context = root
+        .context_label
+        .clone()
+        .unwrap_or_else(|| root.instance.clone());
 
     let mut rows: Vec<Element<'_, Message>> = vec![
-        micro_label(format!("{kind_label} · {}", root.instance), t),
+        micro_label(format!("{kind_label} · {header_context}"), t),
         text(root.title_md.clone())
             .size(15)
             .font(Font {
@@ -2493,7 +2684,8 @@ fn reader_view(state: &App, t: Tokens) -> Element<'_, Message> {
     ];
 
     // Root body, rendered as markdown (pre-parsed in `reload_detail` so
-    // the element borrows UI state, not a local).
+    // the element borrows UI state, not a local; the fallback parse of
+    // the selected row also happens there — see `reload_detail`).
     let body_card = container(
         scrollable(
             markdown::view(state.detail_md.iter(), current_theme(state)).map(Message::OpenUrl),
@@ -2571,11 +2763,11 @@ fn reader_view(state: &App, t: Tokens) -> Element<'_, Message> {
 
     rows.push(body_card.into());
 
-    // Thread replies, rendered as markdown like the root (plain-text
-    // fallback when the parsed reply is empty).
-    for (reply_index, reply_row) in thread.iter().skip(1).enumerate() {
-        let reply_md = state.detail_reply_mds.get(reply_index);
-        let body: Element<'_, Message> = match reply_md {
+    // Thread replies: rendered as markdown from the pre-parsed
+    // `detail_mds` (aligned with `thread` by index); plain-text
+    // fallback when the parsed reply is empty or missing.
+    for (index, reply_row) in thread.iter().enumerate().skip(1) {
+        let body: Element<'_, Message> = match state.detail_mds.get(index) {
             Some(items) if !items.is_empty() => {
                 markdown::view(items.iter(), current_theme(state)).map(Message::OpenUrl)
             }
@@ -2745,6 +2937,27 @@ fn parse_options_fields(raw: &str) -> Result<toml::Table, String> {
     Ok(options)
 }
 
+/// The keyset cursor pointing just past `row` in inbox order.
+///
+/// Mirrors the store exactly: `page()` orders by
+/// `occurred_at DESC, instance DESC, native_id DESC` over the stored
+/// RFC3339-Millis text, and the `before` predicate is the row-value
+/// `(occurred_at, instance, native_id) < (?, ?, ?)` against that same
+/// text. So the cursor carries the row's `occurred_at` formatted the
+/// way the store writes it — `to_rfc3339_opts(SecondsFormat::Millis,
+/// true)`, e.g. `2026-12-19T01:02:03.456Z` — plus instance/native_id
+/// verbatim. Lexicographic order of that text is chronological order,
+/// which is what makes the comparison work.
+fn keyset_of(row: &ItemRow) -> Keyset {
+    Keyset {
+        occurred_at: row
+            .occurred_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        instance: row.instance.clone(),
+        native_id: row.native_id.clone(),
+    }
+}
+
 fn snippet_of(item: &ItemRow) -> String {
     let body = &item.body_md;
     let first_line = body.lines().next().unwrap_or("");
@@ -2791,8 +3004,10 @@ fn humanize_size(bytes: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{humanize_size, parse_options_fields, App};
+    use super::{humanize_size, keyset_of, parse_options_fields, App};
     use crate::{AppService, Store, Supervisor};
+    use one_place_core::store::ItemRow;
+    use one_place_sdk::EventKind;
     use std::sync::Arc;
 
     // palette_commands only reads plain fields, but App owns a real
@@ -2842,19 +3057,22 @@ mod tests {
             rows: Vec::new(),
             counts: Default::default(),
             health: Vec::new(),
+            conversations: Vec::new(),
             detail: None,
+            next_before: None,
+            exhausted: false,
             searching: false,
             search_input: String::new(),
             search_count: 0,
             source: None,
+            conversation: None,
             kind_filter: None,
             folder_filter: None,
             unread_only: false,
             selected: 0,
-            has_older: false,
             detail_open: false,
             detail_md: Vec::new(),
-            detail_reply_mds: Vec::new(),
+            detail_mds: Vec::new(),
             dark: false,
             reduced_motion: false,
             sidebar_open: true,
@@ -3111,6 +3329,94 @@ mod tests {
     }
 
     #[test]
+    fn unified_reload_hides_disabled_source_conversations() {
+        use one_place_sdk::item::{Body, EventKind, Item, ItemKey};
+        use one_place_sdk::{new_snapshot_id, PluginOutput, SyncBatch};
+
+        let mut app = bare_app();
+        let (_, ingestor) = AppService::with_ingestor(Arc::clone(app.app.store()));
+        let item = |instance: &str, native: &str, conv: &str, label: &str| {
+            let mut item = Item::new(ItemKey::new(instance, native), EventKind::Message);
+            item.title = "t".into();
+            item.actor = "Wael".into();
+            item.body = Body::plain("body");
+            item.conversation_id = Some(conv.into());
+            item.context_label = Some(label.into());
+            item.occurred_at = "2026-01-01T00:00:00.000Z".parse().unwrap();
+            item
+        };
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "slack-acme",
+                    Some(new_snapshot_id()),
+                    vec![item("slack-acme", "1", "C-on", "#on")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        ingestor
+            .handle(PluginOutput::Batch(
+                SyncBatch::new(
+                    "demo",
+                    Some(new_snapshot_id()),
+                    vec![item("demo", "2", "C-off", "#off")],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        // Unified view (source = None): the disabled source's channel
+        // must not appear in the rail roll-up — selecting it used to
+        // open an empty inbox (page_query restricts to enabled).
+        app.reload();
+        let ids: Vec<&str> = app
+            .conversations
+            .iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["C-on"], "disabled channel leaked: {ids:?}");
+
+        // Every source disabled: the rail is empty, not flooded.
+        app.config
+            .sources
+            .values_mut()
+            .for_each(|s| s.enabled = false);
+        app.reload();
+        assert!(app.conversations.is_empty(), "all-disabled rail is empty");
+    }
+
+    #[test]
+    fn opening_search_clears_conversation_filter() {
+        let mut app = bare_app();
+        app.conversation = Some("C1".into());
+        app.selected = 3;
+        app.exhausted = true;
+
+        let _ = super::update(&mut app, super::Message::ToggleSearch);
+        assert!(app.searching, "search opened");
+        assert_eq!(
+            app.conversation, None,
+            "opening search clears the conversation filter (search ignores it)"
+        );
+        assert_eq!(app.selected, 0, "selection reset");
+        assert_eq!(
+            app.page_query().conversation_id,
+            None,
+            "page query no longer carries the stale filter"
+        );
+
+        // Exiting search need not restore the filter.
+        let _ = super::update(&mut app, super::Message::ToggleSearch);
+        assert!(!app.searching);
+        assert_eq!(app.conversation, None);
+    }
+
+    #[test]
     fn palette_window_follows_selection() {
         use super::palette_window;
         // Head pinned while selection is inside the first window.
@@ -3163,6 +3469,107 @@ mod tests {
             Some(45)
         );
         assert_eq!(table.len(), 4, "the empty pair is skipped");
+    }
+
+    fn row(instance: &str, native_id: &str, occurred_at: &str) -> ItemRow {
+        ItemRow {
+            instance: instance.to_owned(),
+            native_id: native_id.to_owned(),
+            kind: EventKind::Message,
+            actor: "Wael".into(),
+            title_md: "t".into(),
+            body_md: "b".into(),
+            url: None,
+            thread_id: None,
+            thread_order: None,
+            conversation_id: None,
+            context_label: None,
+            version: 1,
+            source_unread: true,
+            attention: false,
+            occurred_at: occurred_at.parse().unwrap(),
+            first_seen_at: occurred_at.parse().unwrap(),
+            read_below_version: 0,
+            dismissed_at: None,
+            folder: None,
+            recipients: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn keyset_of_matches_store_text_format() {
+        // The store persists occurred_at as RFC3339 with exactly
+        // millisecond precision (`2026-12-19T01:02:03.456Z`); the
+        // cursor must reproduce that text, or the `<` row-value
+        // predicate would skip/duplicate a boundary row.
+        let r = row("slack", "C1:1000", "2026-12-19T01:02:03.456Z");
+        let k = keyset_of(&r);
+        assert_eq!(k.occurred_at, "2026-12-19T01:02:03.456Z");
+        assert_eq!(k.instance, "slack");
+        assert_eq!(k.native_id, "C1:1000");
+    }
+
+    #[test]
+    fn keyset_of_truncates_to_millis_like_the_store() {
+        // Stored rows are normalized to millisecond precision on
+        // write; a sub-millisecond occurred_at must format the same
+        // way (round-trip: parse the cursor text back, re-format,
+        // get the same text).
+        let r = row("slack", "1", "2026-12-19T01:02:03.456789Z");
+        let k = keyset_of(&r);
+        assert_eq!(k.occurred_at, "2026-12-19T01:02:03.456Z");
+        let reparsed: ItemRow = row("slack", "1", &k.occurred_at);
+        assert_eq!(keyset_of(&reparsed), k, "cursor is a fixed point");
+    }
+
+    #[test]
+    fn keyset_ordering_matches_inbox_order() {
+        // Inbox order is occurred_at DESC, instance DESC, native_id
+        // DESC; the `before` predicate `(ts, instance, native) < cursor`
+        // must therefore select exactly the rows after the cursor row.
+        let cursor = keyset_of(&row("slack", "C2:9", "2026-12-19T01:00:00.000Z"));
+        let triple = |k: &one_place_core::store::Keyset| {
+            (
+                k.occurred_at.clone(),
+                k.instance.clone(),
+                k.native_id.clone(),
+            )
+        };
+        // Rows AFTER the cursor in inbox (DESC) order have SMALLER
+        // triples — that is exactly what the `<` predicate selects.
+        let after: Vec<_> = [
+            // older timestamp
+            row("slack", "C9:1", "2026-12-19T00:59:59.999Z"),
+            // same timestamp, instance sorts before "slack"
+            row("slac", "C1:1", "2026-12-19T01:00:00.000Z"),
+            // same ts+instance, native_id sorts before the cursor's
+            row("slack", "C2:0", "2026-12-19T01:00:00.000Z"),
+        ]
+        .iter()
+        .map(keyset_of)
+        .filter(|k| triple(k) < triple(&cursor))
+        .collect();
+        assert_eq!(after.len(), 3, "all later rows pass the predicate");
+
+        // Rows BEFORE the cursor (already on page 1) plus the cursor
+        // row itself must NOT pass: strict `<` excludes the boundary.
+        let before_cursor: Vec<_> = [
+            // the cursor row itself
+            row("slack", "C2:9", "2026-12-19T01:00:00.000Z"),
+            // newer timestamp
+            row("slack", "C1:1", "2026-12-19T01:00:00.001Z"),
+            // same ts+instance, native_id sorts after the cursor's
+            row("slack", "C2:a", "2026-12-19T01:00:00.000Z"),
+        ]
+        .iter()
+        .map(keyset_of)
+        .filter(|k| triple(k) < triple(&cursor))
+        .collect();
+        assert!(
+            before_cursor.is_empty(),
+            "cursor and earlier rows are excluded: {before_cursor:?}"
+        );
     }
 
     #[test]

@@ -12,9 +12,13 @@
 //!   notification polling.
 //! - `gitlab`: `{ "last_event_id": string? }` — for `after` filtering on
 //!   events/todo pagination.
-//! - `slack`: `{ "channels": { "<id>": { "latest": string } },
-//!   "threads": { "<thread_ts>": { "latest": string } } }` — persisted
-//!   read position per channel and per thread.
+//! - `slack`: `{ "channels": { "<id>": { "latest": string,
+//!     "backfill_done": boolean } }, "users": { "<id>": string } }` —
+//!   per-channel persisted read position (`latest` is a numeric ts),
+//!   whether the channel's initial backfill completed
+//!   (`backfill_done: false` = pending: a truncated backfill is
+//!   retried as read history on later syncs), and the identity cache.
+//!   (`threads` positions were planned here but never stored.)
 //! - `graph-mail`: `{ "folders": { "<folder>": { "delta_link": string? } } }` —
 //!   OData delta link per mail folder. Legacy single-folder cursors may
 //!   still carry a top-level `"delta_link"`; the plugin migrates it on the
